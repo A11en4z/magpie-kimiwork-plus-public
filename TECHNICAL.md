@@ -144,7 +144,7 @@ The private control API is undocumented. Before connecting, the adapter probes `
 The package includes the upstream KimiWork + background component and has no npm runtime dependencies. Tests use isolated temporary directories and synthetic credentials.
 
 ```sh
-bun test packages/kimi-desktop
+bun test
 ```
 
 The model catalog is fetched from Magpie's `/v1/models` with this agent's credential and registered User-Agent. Magpie owns its visibility, picked/hidden models, disables and ordering. The adapter never opens Magpie's `providers.json` or `settings.json`. It rechecks the gateway catalog before every inference; removed selections are refused even during a running turn, and an unavailable catalog returns a fixed error instead of falling back to an unrestricted list. This package includes no Electron injection hook or model-menu patch. The icon is Kimi's desktop application icon.

@@ -1,6 +1,6 @@
 {
   "name": "magpie-kimiwork-plus-preview",
-  "version": "0.1.8-native-menu.11",
+  "version": "0.1.8-native-menu.12",
   "description": "Kimi desktop Work as a Magpie agent, using the models configured in Magpie",
   "type": "module",
   "main": "./index.mjs",
@@ -32,7 +32,8 @@
     "settings.html",
     "page",
     "README.md",
-    "COMPATIBILITY.md"
+    "COMPATIBILITY.md",
+    "TECHNICAL.md"
   ],
   "keywords": [
     "magpie",
@@ -43,12 +44,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/A11en4z/magpie-kimiwork-plus-public.git",
-    "directory": "packages/kimi-desktop"
+    "url": "git+https://github.com/A11en4z/magpie-kimiwork-plus-public.git"
   },
   "magpie": {
-    "name": "Kimi Work",
-    "summary": { "zh": "将 Kimi 桌面版 Work 接入 Magpie 模型，并提供原生模型菜单、角色路由和本地设置页。", "en": "Connect Kimi desktop Work to Magpie models with a native model menu, role routing, and a local settings page." },
+    "name": "Kimi Work 原生模型菜单",
+    "summary": { "zh": "在 Kimi Work 内选择 Magpie 的模型和路由组，沿用 Magpie 网关的脱敏、用量和费用统计。适用于 Windows x64。", "en": "Choose Magpie models and routing groups in Kimi Work. Requests use Magpie redaction, usage, and cost tracking. Windows x64." },
     "agent": "./kimi-desktop.agent.js",
     "page": {
       "title": "Kimi Work models",

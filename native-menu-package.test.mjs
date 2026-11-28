@@ -52,7 +52,7 @@ async function collectManifestArtifacts() {
 }
 
 test('package entry files and page service match the manifest', async () => {
-  assert.equal(manifest.version, '0.1.8-native-menu.11');
+  assert.equal(manifest.version, '0.1.8-native-menu.12');
 
   const files = {
     main: packageFile(manifest.main),
@@ -74,15 +74,15 @@ test('package entry files and page service match the manifest', async () => {
   assert.deepEqual(manifest.repository, {
     type: 'git',
     url: 'git+https://github.com/A11en4z/magpie-kimiwork-plus-public.git',
-    directory: 'packages/kimi-desktop',
   });
 });
 
-test('package artifact inventory is pinned to the reviewed 34 files', async () => {
+test('package artifact inventory contains only the expected files', async () => {
   const expected = [
     'COMPATIBILITY.md',
     'LICENSE',
     'README.md',
+    'TECHNICAL.md',
     'adapter.mjs',
     'agent-profiles.mjs',
     'agent-routing.mjs',
