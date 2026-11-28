@@ -1399,6 +1399,24 @@ const AUTO_SYNC_PENDING_STATES = new Set([
 ]);
 const AUTO_SYNC_BLOCKED_STATES = new Set(['requires_restart', 'failed']);
 
+export const STALE_NATIVE_CATALOG = 'native_catalog_stale_models';
+
+// The daemon can mark a reduced catalog as synced when all remaining
+// aliases exist in Kimi, even if the previous aliases are still present.
+export function nativeCatalogHasStaleModels(integration, modelCount) {
+  const readback = integration?.readback;
+  if (integration?.applied !== true || readback?.active !== true
+      || readback.accountVerified !== true || readback.reason
+      || !Number.isSafeInteger(modelCount) || modelCount <= 0
+      || !Number.isSafeInteger(readback.models) || readback.models <= modelCount
+      || !isRecord(integration.aliases) || !Array.isArray(readback.aliases)) return false;
+  const expected = new Set(Object.values(integration.aliases));
+  const actual = new Set(readback.aliases);
+  return expected.size === modelCount
+    && actual.size === readback.models
+    && [...expected].every(alias => typeof alias === 'string' && alias.length > 0 && actual.has(alias));
+}
+
 function nativeEvidence(snapshot, {
   release = false,
   managedTakeover = false,
@@ -1424,6 +1442,10 @@ function nativeEvidence(snapshot, {
   } else if (syncPending || AUTO_SYNC_PENDING_STATES.has(sync)) {
     readiness = 'pending';
     reason = syncReason || `native_sync_${sync}`;
+  } else if (!release && managedTakeover && sync === 'synced'
+      && nativeCatalogHasStaleModels(integration, snapshot.models.length)) {
+    readiness = 'pending';
+    reason = STALE_NATIVE_CATALOG;
   } else if (sync === 'synced') {
     readiness = 'ready';
     reason = '';

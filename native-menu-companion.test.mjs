@@ -949,6 +949,44 @@ test('managed release disables takeover before cleanup and leaves a disabled bas
   }
 });
 
+test('a synced subset is pending while Kimi still holds aliases removed from Magpie', async () => {
+  const f = await fixture();
+  try {
+    const client = f.companion();
+    const input = {
+      baseURL: 'http://127.0.0.1:3456/v1',
+      apiKey: API_SECRET,
+      models: [model('openai/gpt-5')],
+      managed: true,
+    };
+    await client.enableManagedWorkspace(input);
+    const integration = {
+      state: 'ready',
+      applied: true,
+      aliases: { 'openai/gpt-5': 'visible-alias' },
+    };
+    const readback = { active: true, accountVerified: true };
+    f.daemon.setNative({
+      autoSync: { state: 'synced', pending: false },
+      integration: { ...integration, readback: {
+        ...readback, models: 2, aliases: ['visible-alias', 'hidden-alias'],
+      } },
+    });
+    const pending = await client.sync(input);
+    assert.equal(pending.readiness, 'pending');
+    assert.equal(pending.syncReason, 'native_catalog_stale_models');
+
+    f.daemon.setNative({ integration: { ...integration, readback: {
+      ...readback, models: 1, aliases: ['visible-alias'],
+    } } });
+    const ready = await client.sync(input);
+    assert.equal(ready.readiness, 'ready');
+    assert.equal(ready.syncReason, '');
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('managed release waits for cleanup before restoring an enabled external baseline', async () => {
   const f = await fixture({
     autoTakeover: true,

@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { compileNativeMenuModels } from './native-menu-catalog.mjs';
+import { STALE_NATIVE_CATALOG } from './native-menu-companion.mjs';
 
 const CONFIG_FILE = 'native-menu.json';
 const API_KEY_FILE = 'native-menu-key';
@@ -623,8 +624,8 @@ export async function createNativeMenuController({
         }
       }
       if (details.readiness === 'pending'
-          && result.sync === 'deferred_offline'
-          && NATIVE_OFFLINE_SYNC_REASONS.has(result.syncReason)
+          && (result.syncReason === STALE_NATIVE_CATALOG
+            || (result.sync === 'deferred_offline' && NATIVE_OFFLINE_SYNC_REASONS.has(result.syncReason)))
           && Date.now() >= nativeSyncRetryAt
           && supervisor?.retryBundledNativeSync) {
         try {

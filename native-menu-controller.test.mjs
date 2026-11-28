@@ -434,15 +434,18 @@ test('missing native preparation runs automatically once per evidence and an exp
   }, { existing: { mode: 'native', modelIds: [model], managed: true } });
 });
 
-test('retries deferred native sync after Kimi reopens and throttles it for sixty seconds', async () => {
+test.each([
+  ['deferred_offline', 'kimi_not_running'],
+  ['synced', 'native_catalog_stale_models'],
+])('retries native sync in %s (%s) and throttles it for sixty seconds', async (sync, syncReason) => {
   await fixture(async ({ controller, adapter, companion, supervisor, calls }) => {
     let retries = 0;
     companion.sync = async () => {
       calls.push('sync');
       return {
         readiness: 'pending',
-        sync: 'deferred_offline',
-        syncReason: 'kimi_not_running',
+        sync,
+        syncReason,
       };
     };
     supervisor.retryBundledNativeSync = async () => {

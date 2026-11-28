@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { nativeCatalogHasStaleModels } from './native-menu-companion.mjs';
 
 export const NATIVE_MENU_SUPERVISOR_STATE_FILE = 'native-menu-supervisor.json';
 export const NATIVE_MENU_SUPERVISOR_LOCK_FILE = 'native-menu-supervisor.lock';
@@ -2158,6 +2159,7 @@ export function createNativeMenuSupervisor({
       const integration = isObject(before?.integration) ? before.integration : {};
       const autoSync = isObject(integration.autoSync) ? integration.autoSync : {};
       const desktop = isObject(integration.desktop) ? integration.desktop : {};
+      const gateway = before?.gateway;
       const operation = isObject(before?.operation) ? before.operation : null;
       if (operation?.state === 'running') {
         return {
@@ -2167,7 +2169,15 @@ export function createNativeMenuSupervisor({
           reason: 'operation_busy',
         };
       }
-      if (autoSync.state !== 'deferred_offline' || autoSync.reason !== 'kimi_not_running') {
+      const deferred = autoSync.state === 'deferred_offline' && autoSync.reason === 'kimi_not_running';
+      const connections = before.connections?.active;
+      const stale = autoSync.state === 'synced' && autoSync.pending !== true
+        && nativeCatalogHasStaleModels(integration, gateway?.modelCount)
+        && gateway.state === 'running' && loopbackGatewayURL(gateway.url)
+        && gateway.url === integration.readback.url
+        && integration.autoTakeover?.enabled === true
+        && Array.isArray(connections) && connections.some(row => row?.id === MAGPIE_NATIVE_CONNECTION_ID);
+      if (!deferred && !stale) {
         return {
           state: 'native_menu_supervisor_auto_sync_not_required',
           action: 'verify',
@@ -2181,6 +2191,14 @@ export function createNativeMenuSupervisor({
           action: 'verify',
           verified: false,
           reason: desktop.managed === true ? 'kimi_not_running' : 'kimi_not_managed',
+        };
+      }
+      if (stale && gateway.activeRequests !== 0) {
+        return {
+          state: 'native_menu_supervisor_auto_sync_waiting',
+          action: 'verify',
+          verified: false,
+          reason: 'gateway_busy',
         };
       }
 

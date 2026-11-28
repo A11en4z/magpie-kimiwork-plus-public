@@ -1450,54 +1450,77 @@ describe('createNativeMenuSupervisor', () => {
     });
   }
 
-  test('retries a deferred native sync once Kimi is running and managed', async () => {
-    const f = await fixture();
-    const actions = [];
-    let operation = null;
-    try {
-      const supervisor = f.supervisor({
-        bundledDaemon: {
-          async prepare() {
-            return { binary: f.binary, root: f.installRoot, stateDir: f.kwpStateDir, buildId, bundled: true };
-          },
-        },
-        async fetch(url, options = {}) {
-          const parsed = new URL(url);
-          if (parsed.pathname === '/api/health') {
-            return jsonResponse(200, {
-              state: 'running', isolated: true, pid: f.endpointValue.pid,
-              version: f.endpointValue.version, buildId,
-            });
-          }
-          if (parsed.pathname === '/api/actions') {
-            const body = JSON.parse(options.body);
-            actions.push(body.action);
-            operation = { id: 'sync-op', action: body.action, state: 'running' };
-            return jsonResponse(200, { operation });
-          }
-          operation = operation?.action === 'connect-kimi'
-            ? { ...operation, state: 'prepared', result: { ok: true, applied: true } }
-            : operation;
-          return jsonResponse(200, {
-            operation,
-            kimiProcess: { running: true, state: 'checked' },
-            integration: {
-              desktop: { managed: true },
-              autoSync: { state: 'deferred_offline', reason: 'kimi_not_running' },
+  const catalogURL = 'http://127.0.0.1:4343/v1';
+  const staleCatalog = {
+    gateway: { state: 'running', url: catalogURL, modelCount: 1, activeRequests: 0 },
+    connections: { active: [{ id: 'magpie-native-menu' }] },
+    integration: {
+      desktop: { managed: true },
+      autoSync: { state: 'synced', reason: '' },
+      autoTakeover: { enabled: true },
+      applied: true,
+      aliases: { 'provider/visible': 'visible-alias' },
+      readback: {
+        url: catalogURL, active: true, accountVerified: true,
+        models: 2, aliases: ['hidden-alias', 'visible-alias'],
+      },
+    },
+  };
+  for (const [name, state] of [
+    ['a deferred native sync', {
+      integration: {
+        desktop: { managed: true },
+        autoSync: { state: 'deferred_offline', reason: 'kimi_not_running' },
+      },
+    }],
+    ['a synced catalog with stale aliases', staleCatalog],
+  ]) {
+    test(`retries ${name} once Kimi is running and managed`, async () => {
+      const f = await fixture();
+      const actions = [];
+      let operation = null;
+      try {
+        const supervisor = f.supervisor({
+          bundledDaemon: {
+            async prepare() {
+              return { binary: f.binary, root: f.installRoot, stateDir: f.kwpStateDir, buildId, bundled: true };
             },
-          });
-        },
-      });
-      await supervisor.ensureStarted();
-      expect(await supervisor.retryBundledNativeSync()).toEqual({
-        state: 'native_menu_supervisor_auto_sync_dispatched',
-        action: 'connect-kimi',
-        verified: true,
-        restartRequired: false,
-      });
-      expect(actions).toEqual(['connect-kimi']);
-    } finally { await f.cleanup(); }
-  });
+          },
+          async fetch(url, options = {}) {
+            const parsed = new URL(url);
+            if (parsed.pathname === '/api/health') {
+              return jsonResponse(200, {
+                state: 'running', isolated: true, pid: f.endpointValue.pid,
+                version: f.endpointValue.version, buildId,
+              });
+            }
+            if (parsed.pathname === '/api/actions') {
+              const body = JSON.parse(options.body);
+              actions.push(body.action);
+              operation = { id: 'sync-op', action: body.action, state: 'running' };
+              return jsonResponse(200, { operation });
+            }
+            operation = operation?.action === 'connect-kimi'
+              ? { ...operation, state: 'prepared', result: { ok: true, applied: true } }
+              : operation;
+            return jsonResponse(200, {
+              operation,
+              kimiProcess: { running: true, state: 'checked' },
+              ...state,
+            });
+          },
+        });
+        await supervisor.ensureStarted();
+        expect(await supervisor.retryBundledNativeSync()).toEqual({
+          state: 'native_menu_supervisor_auto_sync_dispatched',
+          action: 'connect-kimi',
+          verified: true,
+          restartRequired: false,
+        });
+        expect(actions).toEqual(['connect-kimi']);
+      } finally { await f.cleanup(); }
+    });
+  }
 
   for (const [name, state] of [
     ['Kimi is not running', {
@@ -1520,6 +1543,16 @@ describe('createNativeMenuSupervisor', () => {
         desktop: { managed: true },
         autoSync: { state: 'synced', reason: '' },
       },
+    }],
+    ['the gateway is busy with stale catalog entries', {
+      ...staleCatalog,
+      kimiProcess: { running: true },
+      gateway: { ...staleCatalog.gateway, activeRequests: 1 },
+    }],
+    ['the stale catalog belongs to a different gateway', {
+      ...staleCatalog,
+      kimiProcess: { running: true },
+      gateway: { ...staleCatalog.gateway, url: 'http://127.0.0.1:4344/v1' },
     }],
   ]) {
     test(`does not dispatch deferred native sync while ${name}`, async () => {
