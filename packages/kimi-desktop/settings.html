@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="en" data-theme="__KIMI_SETTINGS_THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="magpie-kimi-settings-token" content="__KIMI_SETTINGS_TOKEN__">
+<title>Kimi Work models</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 24px; background: Canvas; color: CanvasText; }
+  main { max-width: 680px; margin: 0 auto; }
+  h1 { margin: 0 0 8px; font-size: 22px; font-weight: 650; }
+  p { margin: 6px 0; }
+  .muted { color: GrayText; }
+  fieldset { min-width: 0; padding: 0; border: 0; margin: 24px 0 0; }
+  legend { padding: 0; margin-bottom: 8px; font-weight: 600; }
+  .model-list { max-height: 18rem; overflow: auto; border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); border-radius: 8px; }
+  .model-row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; cursor: pointer; }
+  .model-row + .model-row { border-top: 1px solid color-mix(in srgb, CanvasText 10%, Canvas); }
+  .model-row:hover { background: color-mix(in srgb, CanvasText 4%, Canvas); }
+  .model-row input { flex: none; margin: 5px 0 0; accent-color: currentColor; }
+  .model-row span { overflow-wrap: anywhere; }
+  .model-row small { display: block; color: GrayText; }
+  .model-row input:disabled + span, fieldset:disabled { opacity: .65; }
+  fieldset:disabled .model-row { cursor: default; }
+  .empty { padding: 8px 12px; color: GrayText; }
+  .model-options { margin-top: 16px; }
+  .context-value { display: block; margin-top: 8px; }
+  .token-input { width: 16rem; max-width: 100%; padding: 7px 10px; border: 1px solid color-mix(in srgb, CanvasText 28%, Canvas); border-radius: 6px; background: Canvas; color: CanvasText; font: inherit; }
+  .token-input:disabled { opacity: .65; }
+  .option-note { font-size: 13px; }
+  .actions { display: flex; gap: 10px; margin-top: 18px; }
+  .native-menu { margin-top: 24px; padding: 18px; border: 1px solid color-mix(in srgb, CanvasText 18%, Canvas); border-radius: 10px; background: color-mix(in srgb, CanvasText 3%, Canvas); }
+  .native-menu h2 { margin: 0; font-size: 17px; }
+  .native-menu-heading { display: flex; justify-content: space-between; gap: 18px; align-items: flex-start; }
+  .mode-switch { display: flex; flex: none; gap: 8px; align-items: center; font-weight: 600; cursor: pointer; }
+  .mode-switch input { width: 18px; height: 18px; accent-color: currentColor; }
+  .native-status { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+  .native-status-card { padding: 10px 12px; border-radius: 8px; background: Canvas; border: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); }
+  .native-status-card strong { display: block; font-size: 12px; color: GrayText; font-weight: 600; }
+  .native-status-card span { display: block; overflow-wrap: anywhere; }
+  .native-current { margin-top: 12px; }
+  button { padding: 8px 18px; border: 1px solid color-mix(in srgb, CanvasText 28%, Canvas); border-radius: 7px; font: inherit; cursor: pointer; background: Canvas; color: CanvasText; }
+  button:hover:not(:disabled) { background: color-mix(in srgb, CanvasText 6%, Canvas); }
+  button:disabled { opacity: .5; cursor: default; }
+  input:focus-visible, button:focus-visible { outline: 2px solid CanvasText; outline-offset: 3px; }
+  .status { margin-top: 24px; padding-top: 18px; border-top: 1px solid color-mix(in srgb, CanvasText 16%, Canvas); }
+  #notice { min-height: 1.6em; margin-top: 12px; }
+  .error { color: light-dark(#b42318, #ffb4a9); }
+  .guidance { margin-top: 28px; font-size: 13px; color: GrayText; }
+  @media (max-width: 560px) {
+    .native-menu-heading { display: block; }
+    .mode-switch { margin-top: 12px; }
+    .native-status { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="heading">Kimi Work models</h1>
+  <p id="description" class="muted">Choose a primary model. Select a secondary model to enable role routing for new Agent subtasks.</p>
+  <section id="native-menu-panel" class="native-menu" hidden aria-labelledby="native-menu-title">
+    <div class="native-menu-heading">
+      <div>
+        <h2 id="native-menu-title">Follow the Kimi Work native menu</h2>
+        <p id="native-menu-description" class="muted">Use the model menu inside Kimi Work. Choose the models and route groups that may appear there.</p>
+      </div>
+      <label class="mode-switch">
+        <input id="native-menu-enabled" type="checkbox">
+        <span id="native-menu-toggle-label">Follow Kimi Work native menu</span>
+      </label>
+    </div>
+    <div class="native-status">
+      <div class="native-status-card"><strong id="native-menu-readiness-label">Readiness</strong><span id="native-menu-readiness">Checking…</span></div>
+      <div class="native-status-card"><strong id="native-menu-sync-label">Directory sync</strong><span id="native-menu-sync">Checking…</span></div>
+      <div class="native-status-card"><strong id="native-menu-takeover-label">Automatic takeover</strong><span id="native-menu-takeover">Checking…</span></div>
+    </div>
+    <p id="native-menu-status" class="native-current muted" aria-live="polite"></p>
+    <fieldset id="native-menu-models" disabled aria-describedby="native-menu-models-hint">
+      <legend id="native-menu-models-label">Models and route groups in the native menu</legend>
+      <div id="native-menu-model-list" class="model-list"></div>
+      <p id="native-menu-models-hint" class="muted option-note"></p>
+    </fieldset>
+    <p id="native-menu-secondary-note" class="muted option-note"></p>
+    <div class="actions">
+      <button id="native-menu-save" type="button" disabled>Save native-menu choice</button>
+    </div>
+  </section>
+  <form id="settings-form">
+    <fieldset id="primary" disabled aria-describedby="models-hint">
+      <legend id="primary-label">Primary model</legend>
+      <div id="primary-list" class="model-list"></div>
+    </fieldset>
+    <fieldset id="primary-reasoning" class="model-options" disabled aria-describedby="primary-reasoning-hint">
+      <legend id="primary-reasoning-label">Primary reasoning effort</legend>
+      <div id="primary-reasoning-list" class="model-list"></div>
+      <p id="primary-reasoning-hint" class="muted option-note"></p>
+    </fieldset>
+    <fieldset id="primary-context" class="model-options" disabled aria-describedby="primary-context-hint context-guidance">
+      <legend id="primary-context-label">Primary context input budget (counted/estimated)</legend>
+      <div id="primary-context-list" class="model-list"></div>
+      <label id="primary-context-value-label" class="context-value" for="primary-context-tokens">Input token budget</label>
+      <input id="primary-context-tokens" class="token-input" type="number" min="1" step="1" inputmode="numeric" aria-describedby="primary-context-hint context-guidance" disabled>
+      <p id="primary-context-hint" class="muted option-note"></p>
+    </fieldset>
+    <p id="primary-options-hint" class="muted option-note"></p>
+    <fieldset id="secondary" disabled aria-describedby="models-hint">
+      <legend id="secondary-label">Secondary model</legend>
+      <div id="secondary-list" class="model-list"></div>
+    </fieldset>
+    <fieldset id="secondary-reasoning" class="model-options" disabled aria-describedby="secondary-reasoning-hint">
+      <legend id="secondary-reasoning-label">Secondary reasoning effort</legend>
+      <div id="secondary-reasoning-list" class="model-list"></div>
+      <p id="secondary-reasoning-hint" class="muted option-note"></p>
+    </fieldset>
+    <fieldset id="secondary-context" class="model-options" disabled aria-describedby="secondary-context-hint context-guidance">
+      <legend id="secondary-context-label">Secondary context input budget (counted/estimated)</legend>
+      <div id="secondary-context-list" class="model-list"></div>
+      <label id="secondary-context-value-label" class="context-value" for="secondary-context-tokens">Input token budget</label>
+      <input id="secondary-context-tokens" class="token-input" type="number" min="1" step="1" inputmode="numeric" aria-describedby="secondary-context-hint context-guidance" disabled>
+      <p id="secondary-context-hint" class="muted option-note"></p>
+    </fieldset>
+    <p id="secondary-options-hint" class="muted option-note"></p>
+    <p id="models-hint" class="muted">Models available to the current Kimi connection.</p>
+    <p id="context-guidance" class="muted option-note">Only external inference input is limited. This does not expand or change Kimi's native compaction window. Input is checked using Magpie counts or estimates. An over-budget inference request is rejected, and Kimi may attempt automatic compaction. If recovery fails, increase or remove the budget, shorten the input, or start a new conversation. This plugin does not trim history; native compaction may reduce details from earlier messages in subsequent inference. Paid plugins keep their existing authorization, billing, and data-request paths.</p>
+    <div class="actions">
+      <button id="save" type="submit" disabled>Save</button>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </form>
+  <div class="status" aria-live="polite">
+    <p id="connection">Reading settings…</p>
+    <p id="application" class="muted"></p>
+    <p id="primary-options-status" class="muted"></p>
+    <p id="secondary-options-status" class="muted"></p>
+  </div>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <p id="guidance" class="guidance">With a secondary model selected, new Agent calls use it only when both model and subagent_type are omitted. An explicit native subagent_type without model keeps its native profile. Use model="primary" or model="native" for an explicit choice.</p>
+  <p id="path-guidance" class="guidance">If Magpie cannot be located automatically on Windows, you can set magpiePath in the plugin options to the current Magpie executable.</p>
+</main>
+<script nonce="__KIMI_SETTINGS_NONCE__">
+(() => {
+  // The host's ready.lang is forwarded by page/boot.js. As in Magpie,
+  // English is the fallback; Chinese host locales use the Chinese copy.
+  const lang = /^zh(?:-|$)/i.test(new URL(document.baseURI).searchParams.get('lang') || 'en') ? 'zh' : 'en';
+  const localize = pair => pair[lang === 'zh' ? 1 : 0];
+  const copy = {
+    title: ['Kimi Work models', 'Kimi Work 模型'],
+    description: ['Choose a primary model. Select a secondary model to enable role routing for new Agent subtasks.', '选择主模型；只有选择辅助模型后，才会启用新建 Agent 子任务的角色路由。'],
+    nativeMenuTitle: ['Follow the Kimi Work native menu', '跟随 Kimi Work 原生菜单'],
+    nativeMenuDescription: ['Use the model menu inside Kimi Work. Choose the models and route groups that may appear there.', '在 Kimi Work 内选择模型。这里决定原生下拉菜单可以显示哪些模型和路由组。'],
+    nativeMenuToggle: ['Follow Kimi Work native menu', '跟随 Kimi Work 原生菜单'],
+    nativeReadiness: ['Readiness', '就绪检查'],
+    nativeSync: ['Directory sync', '目录同步'],
+    nativeTakeover: ['Automatic takeover', '自动接管'],
+    nativeModels: ['Models and route groups in the native menu', '原生菜单显示的模型和路由组'],
+    nativeModelsHint: ['Only checked models are compiled into the native menu. A missing or duplicate selection stops synchronization instead of guessing.', '只有勾选的项目会编译进原生菜单。勾选项缺失或重复时会停止同步，不会猜测或回退。'],
+    nativeNoModels: ['No gateway models are available. Refresh the catalog and try again.', '暂无可用网关模型，请刷新目录后重试。'],
+    nativeSave: ['Save native-menu choice', '保存原生菜单选择'],
+    nativePrepare: ['Set up the Kimi Work model menu', '完成 Kimi Work 模型菜单设置'],
+    nativeSaving: ['Saving native-menu choice…', '正在保存原生菜单选择…'],
+    nativeSaved: ['Native-menu choice saved.', '原生菜单选择已保存。'],
+    nativeDirty: ['The native-menu choice has unsaved changes.', '原生菜单选择有未保存的更改。'],
+    nativeFixed: ['Use the fixed primary model in this plugin', '使用本插件固定的主模型'],
+    nativePreviewRequirement: ['On Windows x64, this plugin starts its bundled background component with Magpie. Keep Magpie running when opening Kimi Work.', '在 Windows x64 上，内置后台随 Magpie 自动启动。打开 Kimi Work 时请保持 Magpie 运行。'],
+    nativeSecondaryPending: ['Primary requests follow the Kimi Work menu. Signed primary, secondary and native role bindings continue to control Agent subtask models.', '主请求跟随 Kimi Work 菜单。已签名的主模型、副模型和原生角色绑定继续控制 Agent 子任务模型。'],
+    nativeReleasePending: ['Returning to fixed mode after the bundled component releases the model menu.', '正在等待内置后台释放模型菜单，完成后将切回固定模式。'],
+    nativeSelectAtLeastOne: ['Select at least one model or route group before enabling native-menu mode.', '启用原生菜单模式前，请至少选择一个模型或路由组。'],
+    nativeChecking: ['Waiting for the companion to report status…', '等待后台组件报告状态…'],
+    nativeAutoOn: ['Automatic takeover is active. Open Kimi Work as usual.', '自动接管已生效，照常打开 Kimi Work 即可。'],
+    nativeAutoOff: ['Automatic takeover is being enabled. Keep Magpie running while it completes.', '正在开启自动接管，请保持 Magpie 运行。'],
+    nativeAutoExternal: ['Magpie is migrating only the verified rows it previously owned. No separate app action is needed.', 'Magpie 只迁移已确认由自己持有的记录，无需操作独立应用。'],
+    nativeAutoFixed: ['Fixed model mode is active.', '当前使用固定模型。'],
+    nativeAutoUnconfirmed: ['Automatic-takeover status is not confirmed yet. Refresh to check again.', '自动接管状态尚未确认，请刷新重试。'],
+    primary: ['Primary model', '主模型'],
+    secondary: ['Secondary model', '辅助模型'],
+    primaryReasoning: ['Primary reasoning effort', '主模型思考强度'],
+    secondaryReasoning: ['Secondary reasoning effort', '辅助模型思考强度'],
+    primaryContext: ['Primary context input budget (counted/estimated)', '主模型上下文输入预算（计数／估算）'],
+    secondaryContext: ['Secondary context input budget (counted/estimated)', '辅助模型上下文输入预算（计数／估算）'],
+    defaultEffort: ['Use Magpie/provider default', '交给 Magpie／供应方默认'],
+    noBudget: ['No additional input budget', '不额外限制输入'],
+    customContext: ['Set an input budget', '自定义输入预算'],
+    customTokens: ['Input token budget', '输入 token 预算'],
+    reasoningAvailable: ["Choose an effort listed by the model catalog. A reasoning effort fixed in Magpie's routing configuration takes precedence.", '选择模型目录列出的思考强度。Magpie 路由中固定的思考强度优先。'],
+    reasoningUnavailable: ['This model does not list configurable reasoning efforts. Only the Magpie/provider default is available.', '该模型未列出可配置的思考强度，仅可使用 Magpie／供应方默认。'],
+    invalidEffort: ['This reasoning effort is not supported by the selected model. Choose an available effort or the default.', '所选模型不支持当前思考强度。请选择可用强度，或明确恢复默认。'],
+    contextAvailable: ['The model catalog publishes a limit of {limit} tokens.', '模型目录公布上限为 {limit} tokens。'],
+    contextUnavailable: ['The model catalog does not publish a context limit. A custom input budget is unavailable; you can remove the additional budget.', '模型目录未公布上下文上限，无法设置自定义输入预算；仍可选择不额外限制输入。'],
+    contextGuidance: ["Only external inference input is limited. This does not expand or change Kimi's native compaction window. Input is checked using Magpie counts or estimates. An over-budget inference request is rejected, and Kimi may attempt automatic compaction. If recovery fails, increase or remove the budget, shorten the input, or start a new conversation. This plugin does not trim history; native compaction may reduce details from earlier messages in subsequent inference. Paid plugins keep their existing authorization, billing, and data-request paths.", '仅限制外部推理输入，不扩大或改变 Kimi 原生压缩窗口。按 Magpie 计数／估算检查；超预算拒绝本次推理，Kimi 可能尝试自动压缩。恢复失败时需调高或取消预算、缩短输入或新建会话。插件不裁剪历史；原生压缩可能减少后续推理中的早期细节。付费插件保持原授权、计费和数据请求通路。'],
+    invalidContext: ['Enter a positive whole number of tokens.', '请输入 token 正整数。'],
+    contextExceeded: ['The input budget must not exceed the published model catalog limit of {limit} tokens.', '输入预算不能超过模型目录公布上限 {limit} tokens。'],
+    optionsHint: ['Model options are saved in this plugin. Their application is confirmed separately below.', '模型参数以本插件设置为准，应用状态在下方单独确认。'],
+    secondaryInactive: ['No secondary model is selected. Native subtasks use the primary settings; secondary option drafts are not saved while disabled.', '未选择辅助模型。原生子任务沿用主设置；禁用期间不保存辅助参数草稿。'],
+    primaryOptions: ['Primary options:', '主模型参数：'],
+    secondaryOptions: ['Secondary options:', '辅助模型参数：'],
+    dirtyOptions: ['There are unsaved model options.', '模型参数有未保存的更改。'],
+    optionsUnconfirmed: ['Model option application is not confirmed.', '模型参数应用状态尚未确认。'],
+    save: ['Save', '保存'], refresh: ['Refresh', '刷新'],
+    loading: ['Reading settings…', '正在读取设置…'],
+    modelsHint: ['Models available to the current Kimi connection.', '模型列表来自当前 Kimi 连接可用的模型。'],
+    connectFirst: ['Connect Kimi in Magpie Agents → Kimi first, then refresh the model list.', '请先在 Magpie Agents → Kimi 接通，然后刷新模型列表。'],
+    noModels: ['No models are available. Refresh to try again.', '暂无可用模型，请稍后刷新。'],
+    choosePrimary: ['Choose a primary model.', '请选择主模型。'],
+    inherit: ['Use native subagents (role routing off)', '使用原生子代理（不启用角色路由）'],
+    unavailableSaved: ['Saved; currently unavailable', '已保存，当前不可用'],
+    unavailableDraft: ['Unsaved; currently unavailable', '未保存，当前不可用'],
+    dirty: ['There are unsaved changes.', '有未保存的更改。'],
+    dirtyApplication: ['There are unsaved changes. Save before checking whether they are applied.', '有未保存的更改。保存后再确认应用状态。'],
+    applied: ['The primary and secondary model configuration is applied.', '当前主模型与辅助模型配置已应用。'],
+    primaryOnlyApplied: ['The primary model is applied. Native subagents are used; role routing is off.', '主模型已应用。子代理使用原生行为，角色路由未启用。'],
+    waitingApplication: ['Waiting for Kimi to become idle before applying this configuration.', '等待 Kimi 空闲后应用当前配置。'],
+    unconfirmed: ['Application is not confirmed yet. Refresh to check again.', '当前配置的应用状态尚未确认。可稍后刷新查看。'],
+    saving: ['Saving…', '正在保存…'], refreshing: ['Refreshing…', '正在刷新…'],
+    saved: ['Model settings saved.', '模型配置已保存。'],
+    refreshed: ['Settings refreshed.', '设置已刷新。'],
+    refreshedDraft: ['Settings refreshed; unsaved choices were kept.', '设置已刷新，未保存的选择已保留。'],
+    kept: [' Your choices were kept. You can retry.', ' 当前选择已保留，可重试。'],
+    unknownStatus: ['Kimi status is unavailable. Refresh to check again.', 'Kimi 状态暂不可用，请刷新检查。'],
+    unknownError: ['The settings operation could not be completed. Try again later.', '无法完成设置操作，请稍后重试。'],
+    guidance: ['With a secondary model selected, new Agent calls use it only when both model and subagent_type are omitted. An explicit native subagent_type without model keeps its native profile. Use model="primary" or model="native" for an explicit choice.', '选择辅助模型后，只有同时省略 model 和 subagent_type 的新建 Agent 调用才默认使用辅助模型。明确指定原生 subagent_type 且省略 model 时，保留原生类型。可用 model="primary" 或 model="native" 明确选择。'],
+    pathGuidance: ['If Magpie cannot be located automatically on Windows, you can set magpiePath in the plugin options to the current Magpie executable.', 'Windows 下若无法自动定位 Magpie，可在插件选项 magpiePath 指定当前 Magpie 可执行文件。'],
+  };
+  const text = key => localize(copy[key]);
+  const statusNames = {
+    connected: ['Kimi is connected.', 'Kimi 已连接。'],
+    disconnected: ['Kimi is disconnected.', 'Kimi 未连接。'],
+    waiting_kimi: ['Waiting for Kimi Work to start.', '等待 Kimi Work 启动。'],
+    waiting_kimi_idle: ['Waiting for Kimi to become idle.', '等待 Kimi 空闲。'],
+    waiting_kimi_ready: ['Waiting for Kimi to become ready.', '等待 Kimi 就绪。'],
+    restored_waiting_kimi: ['Restoring previous settings; waiting for Kimi.', '正在恢复原配置，等待 Kimi 就绪。'],
+    catalog_sync_failed: ['The model list could not be synchronized.', '模型目录同步失败。'],
+    catalog_unavailable: ['The model list could not be read.', '无法读取模型目录。'],
+    kimi_config_changed: ['Kimi settings changed. Check Kimi before retrying.', 'Kimi 配置已变化，请检查后重试。'],
+    secondary_config_unsupported: ['The current Kimi secondary configuration cannot be used.', '无法使用当前 Kimi 辅助模型配置。'],
+    secondary_model_unsupported_runtime: ['This Kimi runtime does not currently support a secondary model. The primary model remains available.', '当前 Kimi 运行时暂不支持辅助模型，主模型仍可用。'],
+    secondary_model_unavailable: ['The secondary model is unavailable. Choose another model.', '辅助模型当前不可用，请选择其他模型。'],
+    secondary_model_reload_failed: ['Kimi has not confirmed reloading the secondary model. Refresh to retry.', 'Kimi 尚未确认辅助模型已重新载入，请刷新重试。'],
+    agent_profile_conflict: ['A role plugin or generated profile conflicts with the current configuration. Existing files were kept; check before retrying.', '角色插件或生成的 Agent 配置与当前配置冲突，现有文件已保留。请检查后重试。'],
+    secondary_model_waiting_session: ['Settings are saved. Send a message in a Work conversation, then wait for it to become idle so the secondary model configuration can be confirmed.', '设置已保存。请先在 Work 会话中发送一条消息，待会话空闲后确认副模型配置已载入。'],
+    invalid_gateway: ['The Magpie gateway address is invalid. Check the Kimi connection settings.', 'Magpie 网关地址无效，请检查 Kimi 接入设置。'],
+    invalid_connection: ['The Kimi connection settings are invalid. Reconnect Kimi in Magpie.', 'Kimi 接入配置无效，请在 Magpie 中重新接入。'],
+    unsupported_kimi_config: ['The current Kimi configuration cannot be used. Check it before retrying.', '无法使用当前 Kimi 配置，请检查后重试。'],
+    library_path_conflict: ['A Kimi library path conflicts with an existing path.', 'Kimi 资料库路径存在冲突。'],
+    adapter_lock_invalid: ['The Kimi connection lock record is invalid.', 'Kimi 连接锁定记录无效。'],
+    adapter_lock_unavailable: ['The Kimi connection lock record cannot be accessed. Try again later.', '无法访问 Kimi 连接锁定记录，请稍后重试。'],
+    kimi_control_unavailable: ['Kimi control is unavailable. Make sure Kimi Work is running.', '无法连接 Kimi 控制服务，请确认 Kimi Work 已启动。'],
+    kimi_control_timeout: ['Kimi did not respond in time. Refresh to retry.', 'Kimi 未及时响应，请刷新重试。'],
+    kimi_control_closed: ['The Kimi control connection closed. Refresh to retry.', '与 Kimi 的控制连接已关闭，请刷新重试。'],
+    kimi_control_rejected: ['Kimi rejected the configuration operation. Check Kimi before retrying.', 'Kimi 未接受本次配置操作，请检查 Kimi 后重试。'],
+    adapter_failed: ['The Kimi connection encountered a problem. Refresh to retry.', 'Kimi 连接出现问题，请刷新重试。'],
+  };
+  const nativeMenuStatusNames = {
+    disabled: ['Fixed-model mode is selected.', '当前使用固定模型模式。'],
+    native_menu_not_connected: ['Kimi is not connected. Connect Kimi in Magpie Agents → Kimi, then refresh.', 'Kimi 尚未接通。请先在 Magpie Agents → Kimi 接通，然后刷新。'],
+    native_menu_secondary_not_supported: ['The saved secondary-role binding conflicts with the current native-menu state. Refresh to retry the signed role setup.', '已保存的辅助模型角色绑定与当前原生菜单状态冲突。请刷新以重试签名角色设置。'],
+    native_menu_model_ids_invalid: ['The selected allowlist is invalid. Choose the models again and save.', '所选白名单无效。请重新选择模型后保存。'],
+    native_menu_model_id_invalid: ['A selected model ID is invalid. Refresh the catalog and choose it again.', '所选模型 ID 无效。请刷新目录后重新选择。'],
+    native_menu_model_id_duplicate: ['The same model was selected more than once. Remove the duplicate and save again.', '同一模型被重复选择。请移除重复项后重新保存。'],
+    native_menu_model_missing: ['One or more selected models are missing from the latest gateway catalog. Refresh, then remove or reselect them.', '最新网关目录中缺少一个或多个已选模型。请刷新后移除或重新选择。'],
+    native_menu_model_context_required: ['Kimi Work requires a published context window. Select models whose context window is listed in Magpie.', 'Kimi Work 要求填写上下文窗口。请选择在 Magpie 目录中已注明上下文窗口的模型。'],
+    native_menu_catalog_invalid: ['The gateway catalog has an invalid shape. Refresh the Kimi connection before retrying.', '网关目录结构无效。请刷新 Kimi 连接后重试。'],
+    native_menu_catalog_row_invalid: ['The gateway catalog contains an invalid model row. Refresh the catalog before retrying.', '网关目录包含无效模型记录。请刷新目录后重试。'],
+    native_menu_catalog_duplicate: ['The gateway catalog contains duplicate model IDs. Refresh it and resolve the conflict before retrying.', '网关目录包含重复的模型 ID。请刷新并解决冲突后重试。'],
+    native_menu_foreign_workspace: ['Another KimiWork + workspace or takeover owner was detected. Close the conflicting instance before retrying.', '检测到其他 KimiWork + 工作区或接管者。请关闭冲突实例后重试。'],
+    native_menu_migration_required: ['Existing model-directory settings need migration. Keep Kimi Work idle while Magpie completes it.', '现有模型目录设置需要迁移。迁移期间请保持 Kimi Work 空闲。'],
+    native_menu_auto_takeover_enabled: ['An older standalone KimiWork + background still owns automatic takeover. Exit that background before Magpie takes over.', '旧版独立 KimiWork + 后台仍在自动接管。请退出该后台，Magpie 会自动继续。'],
+    native_menu_incompatible: ['The bundled native-menu component is incompatible. Reinstall this Magpie plugin, then refresh.', '内置原生菜单组件不兼容。请重新安装此 Magpie 插件后刷新。'],
+    native_menu_companion_restart_required: ['The bundled background has saved settings waiting to be applied. Magpie retries automatically; restart Magpie only if the state persists.', '内置后台有已保存但尚未应用的设置。Magpie 会自动重试；仅当状态持续不变时再重启 Magpie。'],
+    native_menu_workspace_too_large: ['This directory exceeds the 32 KiB workspace update limit in KimiWork +. Reduce the directory size before retrying.', '目录超过 KimiWork + 的 32 KiB 写入上限。请缩小目录后重试。'],
+    native_menu_auth_failed: ['The bundled companion rejected the integration handshake. Restart Magpie and retry.', '内置后台组件拒绝了集成握手。请重启 Magpie 后重试。'],
+    native_menu_ownership_conflict: ['Ownership of the Kimi model directory conflicts with another writer. Release the other writer before retrying.', 'Kimi 模型目录的所有权与其他写入者冲突。请先释放其他写入者后重试。'],
+    native_menu_unavailable: ['The bundled background component is unavailable. Restart Magpie and retry.', '内置后台不可用。请重启 Magpie 后重试。'],
+    native_menu_bundled_platform_unsupported: ['The native model menu requires Windows x64.', '原生模型菜单需要 Windows x64。'],
+    native_menu_bundled_binary_missing: ['The bundled background component is missing. Reinstall this Magpie plugin.', '插件缺少内置后台，请重新安装此 Magpie 插件。'],
+    native_menu_bundled_binary_invalid: ['The bundled component failed its integrity check.', '内置后台未通过完整性校验。'],
+    native_menu_bundled_path_invalid: ['The bundled component cannot use its Magpie state directory.', '内置后台无法使用 Magpie 的状态目录。'],
+    native_menu_bundled_stop_pending: ['Waiting for the bundled component to stop.', '正在等待内置后台停止。'],
+    native_menu_preparation_required: ['Magpie tries the native-menu preparation automatically. Windows may ask for permission once; use the button below only to retry a pending setup.', 'Magpie 会自动尝试完成原生菜单准备。Windows 可能会请求一次授权；仅在准备仍待处理时使用下方按钮重试。'],
+    native_menu_feature_disabled: ['Kimi Work has not exposed the native model menu yet. Save again to retry setup.', 'Kimi Work 尚未开放原生模型菜单。请重新保存以重试设置。'],
+    native_menu_legacy_takeover_active: ['Standalone KimiWork + still owns automatic takeover. Exit its background component or uninstall the standalone app to continue.', '独立 KimiWork + 仍在自动接管。退出其后台或卸载独立应用后，Magpie 会继续。'],
+    native_menu_legacy_release_pending: ['Waiting for the previous backend to release the Magpie model directory. Keep Kimi Work idle.', '正在等待旧后台释放 Magpie 的模型目录，请让 Kimi Work 保持空闲。'],
+    native_menu_legacy_release_failed: ['The previous backend could not release the Magpie model directory. Exit or uninstall standalone KimiWork + to continue.', '旧后台无法释放 Magpie 的模型目录。退出或卸载独立 KimiWork + 后可继续。'],
+    native_menu_legacy_endpoint_unverified: ['A previous background process could not be verified. Exit standalone KimiWork + to continue.', '旧后台进程无法验证。请退出独立 KimiWork + 后继续。'],
+    native_menu_legacy_ownership_unverified: ['The previous model directory could not be attributed to Magpie. Exit standalone KimiWork + to continue.', '无法确认旧模型目录的归属。请退出独立 KimiWork + 后继续。'],
+    native_menu_legacy_status_unverified: ['The status of the previous backend could not be verified. Exit standalone KimiWork + to continue.', '无法确认旧后台的状态。请退出独立 KimiWork + 后继续。'],
+    native_menu_supervisor_process_unavailable: ['Windows could not confirm the bundled process. Magpie will check again.', 'Windows 暂时无法确认内置后台进程，Magpie 会重试。'],
+    native_menu_supervisor_recovering: ['Magpie is restarting the bundled background component.', 'Magpie 正在重启内置后台。'],
+    native_menu_supervisor_restart_required: ['Restart Magpie to recover the bundled background component.', '请重启 Magpie 以恢复内置后台。'],
+    native_menu_supervisor_owner_active: ['Another live Magpie host owns the bundled background. This instance waits for that host to exit before taking over.', '另一个仍在运行的 Magpie 宿主持有内置后台。当前实例会等待该宿主退出后再接管。'],
+    native_menu_config_invalid: ['The plugin native-menu state is invalid. Re-save the model selection after checking the status.', '插件原生菜单状态无效。请检查状态后重新保存模型选择。'],
+    native_menu_settings_unavailable: ['Native-menu settings are unavailable while the background service is not ready. Refresh to retry automatic startup.', '后台服务尚未就绪，原生菜单设置暂不可用。请刷新以重试自动启动。'],
+    native_menu_release_pending: ['Waiting for the bundled component to release the model menu before returning to fixed mode.', '正在等待内置后台释放原生模型菜单。'],
+    native_menu_shutdown_release_pending: ['Magpie is finishing the previous cleanup before restoring the model menu.', 'Magpie 正在完成上次退出时的清理，之后会恢复原生模型菜单。'],
+    native_menu_startup_release_pending: ['Magpie could not remove its portable background startup entry. Retry returning to fixed mode; other startup entries remain untouched.', 'Magpie 未能移除自己创建的便携后台启动项。请重试切回固定模式，其他启动项保持不变。'],
+    native_menu_sync_pending: ['Waiting for the bundled component to confirm model-directory synchronization.', '正在等待内置后台确认模型目录同步。'],
+    native_menu_sync_failed: ['Model-directory synchronization failed. Check the Magpie plugin status and retry.', '模型目录同步失败。请检查 Magpie 插件状态后重试。'],
+    native_menu_route_repair_failed: ['The automatic route repair failed or was already attempted for this evidence. Review the status, then explicitly save the native-menu choice to retry once.', '当前证据对应的自动路由修复已失败或已经执行过。请检查状态，然后显式保存原生菜单选择以重试一次。'],
+    native_menu_route_repair_restart_required: ['The route repair was applied. Restart Magpie once so the new loopback route can be verified and Kimi can reload the model directory.', '路由修复已经应用。请重启一次 Magpie，以便验证新的本机回环路由并让 Kimi 重新载入模型目录。'],
+    native_menu_route_repair_state_invalid: ['The saved route-repair journal is invalid, so automatic repair is paused. Reinstall this Magpie plugin if restarting and saving again does not clear it.', '已保存的路由修复记录无效，自动修复已暂停。若重启并重新保存后仍未恢复，请重新安装此 Magpie 插件。'],
+    native_menu_route_repair_inspection_failed: ['Magpie could not verify the current route-repair evidence. Check the bundled background status, then save the native-menu choice again.', 'Magpie 无法验证当前路由修复证据。请检查内置后台状态，然后重新保存原生菜单选择。'],
+    native_menu_route_repair_evidence_changed: ['The route changed while repair was starting. Magpie stopped the old repair attempt and will reassess the new state automatically.', '开始修复时路由证据已经变化。Magpie 已停止旧的修复尝试，并会自动重新评估新状态。'],
+    native_menu_preparation_state_invalid: ['The saved first-time preparation record is invalid, so automatic preparation is paused. Save the native-menu choice again to recover the record.', '已保存的首次准备记录无效，自动准备已暂停。重新保存一次原生菜单选择即可恢复记录。'],
+    route_repair_failed: ['The automatic route repair failed. Review the status, then explicitly save the native-menu choice to retry once.', '自动路由修复失败。请检查状态，然后显式保存原生菜单选择以重试一次。'],
+    native_menu_bridge_unavailable: ['The Magpie bridge is not ready for native-menu traffic. Wait for Kimi to become idle or restart Magpie.', 'Magpie 桥接尚未准备好处理原生菜单请求。请等待 Kimi 空闲或重启 Magpie。'],
+    native_menu_catalog_unavailable: ['The gateway catalog could not be read. Check the Magpie connection and retry.', '无法读取网关目录。请检查 Magpie 连接后重试。'],
+    native_menu_waiting_kimi_idle: ['Waiting for Kimi to become idle before changing the takeover.', '等待 Kimi 空闲后更改接管状态。'],
+    native_menu_transition_failed: ['The takeover transition failed. Check the Magpie plugin status, then retry.', '接管切换失败。请检查 Magpie 插件状态后重试。'],
+    ready: ['The native model directory is ready.', '原生模型目录已就绪。'],
+    pending: ['Waiting for the Kimi Work model menu to become ready.', '正在等待 Kimi Work 模型菜单就绪。'],
+    blocked: ['Native-menu synchronization is blocked. Resolve the detailed status below, then refresh.', '原生菜单同步已被阻止。请按下方的详细状态处理后再刷新。'],
+    unavailable: ['Native-menu status is unavailable. Refresh while Magpie is running.', '暂时无法读取原生模型菜单状态，请在 Magpie 运行时刷新。'],
+    synced: ['The model directory is synchronized.', '模型目录已同步。'],
+    scheduled: ['Model-directory synchronization is queued.', '模型目录同步已排队。'],
+    syncing: ['Synchronizing the model directory.', '正在同步模型目录。'],
+    deferred_offline: ['Open Kimi Work to finish synchronization.', '打开 Kimi Work 后继续同步。'],
+    waiting_unmanaged: ['Waiting for the bundled component to connect to Kimi Work.', '正在等待内置后台连接 Kimi Work。'],
+    waiting_login: ['Sign in to your usual account in the Kimi desktop app.', '请在 Kimi 桌面应用登录常用账号。'],
+    failed: ['Model-directory synchronization failed. Check the Magpie plugin status and retry.', '模型目录同步失败。请检查 Magpie 插件状态后重试。'],
+    idle: ['Open Kimi Work to check the selected models.', '请打开 Kimi Work 查看所选模型。'],
+    needs_sync: ['The native model directory needs synchronization.', '原生模型目录需要同步。'],
+    requires_restart: ['Wait for Kimi to become idle, then restart Kimi Work when prompted.', '请等待 Kimi 空闲，然后按提示重启 Kimi Work。'],
+    waiting_kimi_idle: ['Waiting for Kimi to become idle before taking over.', '等待 Kimi 空闲后接管。'],
+    waiting_kimi_exit: ['Close Kimi Work so the companion can prepare and take over.', '请关闭 Kimi Work，后台组件将准备并接管。'],
+  };
+  const optionStatusNames = {
+    not_configured: ['Using Magpie/provider defaults. Save to set independent role options.', '使用 Magpie／供应方默认；保存可设置独立参数。'],
+    pending: ['Saved options are waiting for Kimi confirmation.', '参数已保存，等待 Kimi 确认。'],
+    applied: ["Subsequent requests use this plugin's model options and input budget rules.", '后续请求使用本插件的模型参数和输入预算规则。'],
+    context_unavailable: ['This Kimi runtime cannot confirm an independent context budget.', '当前 Kimi 运行时无法确认独立上下文预算。'],
+    unavailable: ['The model capabilities or connection are unavailable.', '模型能力或连接当前不可用。'],
+  };
+  const errors = {
+    invalid_session: ['The settings service restarted. Reopen this page.', '设置服务已重启，请重新打开此页面。'],
+    connect_kimi_first: ['Connect Kimi in Magpie Agents → Kimi first, then refresh.', '请先在 Magpie Agents → Kimi 接通，然后刷新。'],
+    model_not_enabled_for_kimi: ['This model is unavailable. Refresh the model list and choose again.', '该模型当前不可用，请刷新模型列表后重新选择。'],
+    connection_changed: ['The Kimi connection changed. Refresh before retrying.', 'Kimi 连接已变化，请刷新后重试。'],
+    settings_unavailable: ['Settings are unavailable. Refresh later.', '设置暂时不可用，请稍后刷新。'],
+    settings_read_failed: ['Settings could not be read. Refresh later.', '无法读取设置，请稍后刷新。'],
+    settings_save_failed: ['Settings could not be saved. Refresh before retrying.', '保存失败，请刷新后重试。'],
+    primary_model_unavailable: ['The Magpie executable was not found. Set magpiePath in the plugin options.', '找不到当前 Magpie 可执行文件，请在插件选项 magpiePath 中配置。'],
+    primary_model_update_failed: ['The primary model change is unconfirmed. Refresh to check it.', '主模型修改尚未确认，请刷新检查。'],
+    settings_partially_saved: ['Primary model changed; remaining model preferences were not saved. Refresh before retrying.', '主模型已更改，其余模型偏好未保存。请刷新后重试。'],
+    context_control_unavailable: ['This Kimi runtime cannot control the context budget. The change was not saved.', '当前 Kimi 运行时无法控制上下文预算，本次参数未保存。'],
+    context_count_unavailable: ['The input count could not be obtained, or the current message format is unsupported. This inference request was not sent. Retry or remove the additional input budget.', '无法取得输入计数或当前消息格式不受支持；本次推理未发送，可重试或取消额外预算。'],
+    native_menu_model_ids_invalid: ['The selected allowlist is invalid. Choose the models again and save.', '所选白名单无效。请重新选择模型后保存。'],
+    native_menu_model_missing: ['A selected model is no longer in the gateway catalog. Refresh and update the allowlist.', '已选模型已不在网关目录中。请刷新并更新白名单。'],
+    native_menu_catalog_empty: ['Magpie currently offers no models to Kimi.', 'Magpie 当前没有对 Kimi 可见的模型。'],
+    native_menu_foreign_workspace: ['Another model-directory writer is in use. Close the conflicting process before retrying.', '其他模型目录写入者正在使用。请关闭冲突进程后重试。'],
+    native_menu_release_pending: ['Returning to fixed mode is still pending. Keep Magpie and Kimi Work running while cleanup completes.', '仍在等待切回固定模式。清理完成前请保持 Magpie 和 Kimi Work 运行。'],
+    native_menu_incompatible: ['The bundled native-menu component is incompatible. Reinstall this Magpie plugin before retrying.', '内置原生菜单组件不兼容。请重新安装此 Magpie 插件后重试。'],
+    native_menu_auth_failed: ['The bundled integration handshake failed. Restart Magpie before retrying.', '内置集成握手失败。请重启 Magpie 后重试。'],
+    native_menu_ownership_conflict: ['Another process owns the Kimi model directory. Release it before retrying.', '其他进程正在接管 Kimi 模型目录。请释放后重试。'],
+    native_menu_config_invalid: ['The plugin native-menu state is invalid. Check the status and save the model selection again.', '插件原生菜单状态无效。请检查状态并重新保存模型选择。'],
+    native_menu_unavailable: ['The bundled background component is unavailable. Restart Magpie and retry.', '内置后台不可用。请重启 Magpie 后重试。'],
+    native_menu_settings_unavailable: ['Native-menu settings are unavailable while the background service starts. Retry shortly.', '后台服务正在启动，原生菜单设置暂不可用。请稍后重试。'],
+    unreachable: ['The settings service could not be reached. Check that the Magpie plugin is running.', '无法连接设置服务，请确认 Magpie 插件已启动后重试。'],
+  };
+  const errorText = code => localize(Object.hasOwn(errors, code) ? errors[code]
+    : Object.hasOwn(nativeMenuStatusNames, code) ? nativeMenuStatusNames[code] : copy.unknownError);
+  document.documentElement.lang = lang;
+  document.title = text('title');
+  for (const [id, key] of [['heading', 'title'], ['description', 'description'], ['primary-label', 'primary'],
+    ['secondary-label', 'secondary'], ['save', 'save'], ['refresh', 'refresh'], ['connection', 'loading'],
+    ['native-menu-title', 'nativeMenuTitle'], ['native-menu-description', 'nativeMenuDescription'],
+    ['native-menu-toggle-label', 'nativeMenuToggle'], ['native-menu-readiness-label', 'nativeReadiness'],
+    ['native-menu-sync-label', 'nativeSync'], ['native-menu-takeover-label', 'nativeTakeover'],
+    ['native-menu-models-label', 'nativeModels'], ['native-menu-models-hint', 'nativeModelsHint'],
+    ['native-menu-save', 'nativeSave'],
+    ['primary-reasoning-label', 'primaryReasoning'], ['secondary-reasoning-label', 'secondaryReasoning'],
+    ['primary-context-label', 'primaryContext'], ['secondary-context-label', 'secondaryContext'],
+    ['primary-context-value-label', 'customTokens'], ['secondary-context-value-label', 'customTokens'],
+    ['context-guidance', 'contextGuidance'],
+    ['models-hint', 'modelsHint'], ['guidance', 'guidance'], ['path-guidance', 'pathGuidance']]) document.getElementById(id).textContent = text(key);
+
+  const token = document.querySelector('meta[name="magpie-kimi-settings-token"]').content;
+  const primary = document.getElementById('primary'), secondary = document.getElementById('secondary');
+  const primaryList = document.getElementById('primary-list'), secondaryList = document.getElementById('secondary-list');
+  const save = document.getElementById('save'), refresh = document.getElementById('refresh');
+  const connection = document.getElementById('connection'), application = document.getElementById('application');
+  const notice = document.getElementById('notice'), modelsHint = document.getElementById('models-hint');
+  const nativePanel = document.getElementById('native-menu-panel');
+  const nativeEnabled = document.getElementById('native-menu-enabled');
+  const nativeModelsField = document.getElementById('native-menu-models');
+  const nativeModelList = document.getElementById('native-menu-model-list');
+  const nativeModelsHint = document.getElementById('native-menu-models-hint');
+  const nativeDescription = document.getElementById('native-menu-description');
+  const nativeSave = document.getElementById('native-menu-save');
+  const nativeStatus = document.getElementById('native-menu-status');
+  const nativeSecondaryNote = document.getElementById('native-menu-secondary-note');
+  const roles = ['primary', 'secondary'];
+  const defaults = { primaryModel: '', secondaryModel: '', primaryReasoningEffort: '', secondaryReasoningEffort: '', primaryContextTokens: null, secondaryContextTokens: null };
+  const fields = Object.keys(defaults), selection = { ...defaults };
+  let settings = null, busy = false, inputs = [], optionInputs = [], optionRoles = [];
+  let nativeBaseline = null, nativeMode = 'fixed', nativeSelected = new Set(), nativeInputs = [];
+  let nativeReleasePending = false;
+  const followsVisible = () => settings?.nativeMenu?.requested?.followVisible === true;
+  const selectedValue = field => field.endsWith('ContextTokens') && selection[field] !== null && selection[field] !== ''
+    ? Number(selection[field]) : selection[field];
+  const sameIds = (left, right) => left.length === right.length && left.every((id, index) => id === right[index]);
+  const nativeDraft = () => {
+    if (!nativeBaseline) return null;
+    const modelIds = [...nativeSelected], patch = {};
+    if (nativeMode !== nativeBaseline.mode) patch.mode = nativeMode;
+    if (!followsVisible() && !sameIds(modelIds, nativeBaseline.modelIds)) patch.modelIds = modelIds;
+    return patch;
+  };
+  const nativeDirty = () => Object.keys(nativeDraft() || {}).length > 0;
+  const nativePreparationRequired = () => nativeMode === 'native'
+    && ['native_menu_preparation_required', 'native_menu_feature_disabled'].includes(settings?.nativeMenu?.status?.state);
+  const nativeStatusText = code => localize(Object.hasOwn(nativeMenuStatusNames, code)
+    ? nativeMenuStatusNames[code] : copy.nativeChecking);
+  const nativeCategory = (explicit, code, category) => {
+    if (category === 'takeover') {
+      if (explicit === 'automatic') return text('nativeAutoOn');
+      if (explicit === 'disabled') return text('nativeAutoOff');
+      if (explicit === 'externally_enabled' || code === 'native_menu_auto_takeover_enabled') {
+        return text('nativeAutoExternal');
+      }
+      if (nativeBaseline?.mode === 'fixed') return text('nativeAutoFixed');
+      return text('nativeAutoUnconfirmed');
+    }
+    if (explicit) return nativeStatusText(explicit);
+    if (category === 'sync' && code === 'native_menu_auto_takeover_enabled') return text('nativeAutoExternal');
+    if (category === 'sync' && code === 'ready') return nativeStatusText('ready');
+    return nativeStatusText(code);
+  };
+  function showNativeStatus() {
+    const meta = settings?.nativeMenu;
+    if (!meta) return;
+    const status = meta.status, code = status.state;
+    const displayCode = status.restartRequired === true
+      || status.routeRepairState === 'restart_required'
+      ? 'native_menu_route_repair_restart_required' : code;
+    nativeStatus.textContent = nativeStatusText(displayCode);
+    document.getElementById('native-menu-readiness').textContent = nativeCategory(status.readiness, code, 'readiness');
+    document.getElementById('native-menu-sync').textContent = nativeCategory(status.sync, code, 'sync');
+    const takeover = status.takeover || (status.automatic === true ? 'automatic' : '');
+    document.getElementById('native-menu-takeover').textContent = nativeCategory(takeover, code, 'takeover');
+    const notes = [text('nativePreviewRequirement')];
+    if (meta.requested.mode === 'native') notes.push(text('nativeSecondaryPending'));
+    if (nativeReleasePending || (nativeMode === 'fixed' && meta.requested.mode === 'native')) {
+      notes.push(text('nativeReleasePending'));
+    }
+    nativeSecondaryNote.textContent = notes.join(' ');
+  }
+  const draftChanges = () => {
+    const draft = {};
+    if (!settings) return draft;
+    for (const field of fields) if (selectedValue(field) !== settings[field]) draft[field] = selection[field];
+    return draft;
+  };
+  const changes = () => {
+    const patch = {};
+    for (const field of Object.keys(draftChanges())) {
+      if (field.startsWith('secondary') && field !== 'secondaryModel' && !selection.secondaryModel) continue;
+      patch[field] = selectedValue(field);
+    }
+    for (const role of optionRoles) {
+      const initialize = ['not_configured', 'unavailable'].includes(settings[`${role}OptionsStatus`]) && roleEnabled(role);
+      if ((Object.hasOwn(patch, `${role}Model`) || initialize) && selection[`${role}Model`]) {
+        patch[`${role}ReasoningEffort`] = selectedValue(`${role}ReasoningEffort`);
+        patch[`${role}ContextTokens`] = selectedValue(`${role}ContextTokens`);
+      }
+    }
+    return patch;
+  };
+  const modelFor = role => settings?.models.find(model => model.id === selection[`${role}Model`]);
+  const capabilities = role => {
+    const model = modelFor(role);
+    return {
+      efforts: Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts : [],
+      cap: Number.isSafeInteger(model?.contextWindow) && model.contextWindow > 0 ? model.contextWindow : null,
+    };
+  };
+  const roleEnabled = role => !!settings?.enabled && !!modelFor(role);
+  const validation = role => {
+    const errors = { reasoning: '', context: '' };
+    if (!settings?.enabled || (role === 'secondary' && !selection.secondaryModel)) return errors;
+    const { efforts, cap } = capabilities(role), effort = selection[`${role}ReasoningEffort`];
+    if (effort !== '' && !efforts.includes(effort)) errors.reasoning = text('invalidEffort');
+    const field = `${role}ContextTokens`, value = selectedValue(field);
+    if (selection[field] !== null) {
+      if (!Number.isSafeInteger(value) || value < 1) errors.context = text('invalidContext');
+      else if (cap === null) errors.context = text('contextUnavailable');
+      else if (value > cap) errors.context = text('contextExceeded').replace('{limit}', cap);
+    }
+    return errors;
+  };
+  const dirty = () => Object.keys(changes()).length > 0;
+  const canSave = patch => {
+    const fields = Object.keys(patch);
+    return settings?.enabled ? fields.length > 0 && !!selection.primaryModel
+      && roles.every(role => !Object.values(validation(role)).some(Boolean))
+      : fields.length === 1 && patch.secondaryModel === '';
+  };
+  const updateControls = () => {
+    const enabled = !!settings?.enabled, canClear = !!settings?.secondaryModel;
+    primary.disabled = busy || !enabled;
+    secondary.disabled = busy || (!enabled && !canClear);
+    for (const input of inputs) input.disabled = busy || input.dataset.unavailable === 'true'
+      || (!enabled && !(canClear && input.name === 'secondaryModel' && input.value === ''));
+    for (const input of optionInputs) input.disabled = busy || !roleEnabled(input.dataset.role) || input.dataset.unavailable === 'true';
+    for (const role of roles) {
+      const { efforts, cap } = capabilities(role), errors = validation(role), inactive = role === 'secondary' && !selection.secondaryModel;
+      document.getElementById(`${role}-reasoning`).disabled = busy || !roleEnabled(role);
+      document.getElementById(`${role}-context`).disabled = busy || !roleEnabled(role);
+      const tokens = document.getElementById(`${role}-context-tokens`);
+      tokens.disabled = busy || !roleEnabled(role) || selection[`${role}ContextTokens`] === null || cap === null;
+      tokens.setAttribute('aria-invalid', String(!!errors.context));
+      document.getElementById(`${role}-reasoning-hint`).textContent = inactive ? text('secondaryInactive')
+        : errors.reasoning || text(efforts.length ? 'reasoningAvailable' : 'reasoningUnavailable');
+      document.getElementById(`${role}-context-hint`).textContent = inactive ? text('secondaryInactive')
+        : errors.context || text(cap === null ? 'contextUnavailable' : 'contextAvailable').replace('{limit}', cap);
+      document.getElementById(`${role}-options-hint`).textContent = text(inactive ? 'secondaryInactive' : 'optionsHint');
+    }
+    refresh.disabled = busy;
+    save.disabled = busy || !canSave(changes());
+    updateNativeControls();
+  };
+  const tell = (message, error = false) => { notice.textContent = message; notice.className = error ? 'error' : ''; };
+  function addRow(list, field, value, name, unavailable = false, saved = false) {
+    const row = document.createElement('label');
+    row.className = 'model-row';
+    const input = document.createElement('input');
+    input.type = 'radio'; input.name = field; input.value = value;
+    input.checked = selection[field] === value;
+    input.dataset.unavailable = String(unavailable);
+    input.addEventListener('change', () => {
+      if (!input.checked || input.disabled || busy) return;
+      selection[field] = value;
+      fillOptions();
+      changed();
+    });
+    inputs.push(input);
+    const label = document.createElement('span');
+    label.textContent = name;
+    if (unavailable) {
+      const note = document.createElement('small');
+      note.textContent = text(saved ? 'unavailableSaved' : 'unavailableDraft');
+      label.appendChild(note);
+    }
+    row.append(input, label); list.appendChild(row);
+  }
+  function fillModels(list, field) {
+    list.replaceChildren();
+    const value = selection[field], seen = new Set(['']);
+    if (field === 'secondaryModel') addRow(list, field, '', text('inherit'));
+    else if (!value) {
+      const hint = document.createElement('p'); hint.className = 'empty'; hint.textContent = text('choosePrimary'); list.appendChild(hint);
+    }
+    for (const model of settings.models) {
+      if (seen.has(model.id)) continue;
+      seen.add(model.id);
+      const name = model.name && model.name !== model.id ? `${model.name} (${model.id})` : model.id;
+      addRow(list, field, model.id, name);
+    }
+    if (!seen.has(value)) addRow(list, field, value, value, true, value === settings[field]);
+  }
+  function addOptionRow(list, role, field, value, name, checked, unavailable, choose) {
+    const row = document.createElement('label'); row.className = 'model-row';
+    const input = document.createElement('input');
+    input.type = 'radio'; input.name = field; input.value = value; input.checked = checked;
+    input.dataset.role = role; input.dataset.unavailable = String(unavailable);
+    input.addEventListener('change', () => {
+      if (!input.checked || input.disabled || busy) return;
+      choose(); changed();
+    });
+    optionInputs.push(input);
+    const label = document.createElement('span'); label.textContent = name;
+    row.append(input, label); list.appendChild(row);
+  }
+  function fillOptions() {
+    optionInputs = [];
+    for (const role of roles) {
+      const { efforts, cap } = capabilities(role), effortField = `${role}ReasoningEffort`, contextField = `${role}ContextTokens`;
+      const effortList = document.getElementById(`${role}-reasoning-list`); effortList.replaceChildren();
+      for (const value of ['', ...new Set(efforts)]) {
+        addOptionRow(effortList, role, effortField, value, value || text('defaultEffort'), selection[effortField] === value, false,
+          () => { selection[effortField] = value; });
+      }
+      if (selection[effortField] && !efforts.includes(selection[effortField])) {
+        const value = selection[effortField], saved = value === settings[effortField];
+        addOptionRow(effortList, role, effortField, value, `${value} — ${text(saved ? 'unavailableSaved' : 'unavailableDraft')}`, true, true, () => {});
+      }
+      const tokens = document.getElementById(`${role}-context-tokens`);
+      tokens.min = '1'; tokens.step = '1'; tokens.max = cap === null ? '' : String(cap);
+      tokens.value = selection[contextField] === null ? '' : String(selection[contextField]);
+      const contextList = document.getElementById(`${role}-context-list`); contextList.replaceChildren();
+      addOptionRow(contextList, role, `${role}ContextMode`, 'catalog', text('noBudget'), selection[contextField] === null, false,
+        () => { selection[contextField] = null; tokens.value = ''; });
+      addOptionRow(contextList, role, `${role}ContextMode`, 'custom', text('customContext'), selection[contextField] !== null, cap === null,
+        () => { selection[contextField] = tokens.value; });
+    }
+  }
+  function updateNativeControls() {
+    const available = !!settings?.nativeMenu;
+    nativePanel.hidden = !available;
+    if (!available) return;
+    nativeEnabled.checked = nativeMode === 'native';
+    nativeEnabled.disabled = busy;
+    nativeModelsField.hidden = followsVisible();
+    if (followsVisible()) nativeDescription.textContent = localize([
+      'Kimi Work follows the models and route groups visible to Kimi in Magpie.',
+      'Kimi Work 同步 Magpie 中对 Kimi 可见的模型和路由组。',
+    ]);
+    nativeModelsField.disabled = busy || nativeMode !== 'native';
+    for (const input of nativeInputs) input.disabled = busy || nativeMode !== 'native';
+    nativeSave.textContent = text(nativePreparationRequired() ? 'nativePrepare' : 'nativeSave');
+    nativeSave.disabled = busy || (!nativeDirty() && !nativePreparationRequired())
+      || (nativeMode === 'native' && !followsVisible() && nativeSelected.size === 0);
+    nativeModelsHint.textContent = nativeMode !== 'native' ? text('nativeFixed')
+        : settings.models.length ? text('nativeModelsHint') : text('nativeNoModels');
+    showNativeStatus();
+  }
+  function fillNativeModels() {
+    nativeModelList.replaceChildren();
+    nativeInputs = [];
+    const seen = new Set();
+    const addNativeRow = (id, name) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const row = document.createElement('label'); row.className = 'model-row';
+      const input = document.createElement('input');
+      input.type = 'checkbox'; input.value = id; input.checked = nativeSelected.has(id);
+      input.addEventListener('change', () => {
+        if (input.disabled || busy) return;
+        if (input.checked) nativeSelected.add(id); else nativeSelected.delete(id);
+        nativeChanged();
+      });
+      nativeInputs.push(input);
+      const label = document.createElement('span');
+      label.textContent = name && name !== id ? `${name} (${id})` : id;
+      if (!settings.models.some(model => model.id === id)) {
+        const note = document.createElement('small');
+        note.textContent = text('unavailableSaved');
+        label.appendChild(note);
+      }
+      row.append(input, label); nativeModelList.appendChild(row);
+    };
+    for (const model of settings.models) addNativeRow(model.id, model.name);
+    for (const id of nativeSelected) if (!seen.has(id)) addNativeRow(id, id);
+  }
+  function renderNative(value, preserveDraft) {
+    const meta = value.nativeMenu;
+    if (!meta) {
+      nativeBaseline = null;
+      nativeReleasePending = false;
+      nativePanel.hidden = true;
+      return;
+    }
+    const keepMode = preserveDraft && nativeBaseline ? nativeMode : meta.requested.mode;
+    const keepIds = preserveDraft && nativeBaseline ? [...nativeSelected] : [...meta.requested.modelIds];
+    nativeBaseline = {
+      mode: meta.requested.mode,
+      modelIds: [...meta.requested.modelIds],
+    };
+    nativeReleasePending = meta.status.state === 'native_menu_release_pending';
+    nativeMode = keepMode;
+    nativeSelected = new Set(keepIds);
+    if (!followsVisible()) fillNativeModels();
+  }
+  function nativeChanged() {
+    updateNativeControls();
+    const error = nativeMode === 'native' && !followsVisible() && nativeSelected.size === 0
+      ? text('nativeSelectAtLeastOne') : '';
+    tell(error || (nativeDirty() ? text('nativeDirty') : ''), !!error);
+  }
+  function showApplication() {
+    if (!settings) return;
+    if (dirty()) application.textContent = text('dirtyApplication');
+    else if (settings.status === 'connected' && settings.primaryModel
+        && settings.appliedPrimaryModel === settings.primaryModel
+        && settings.secondaryModel && settings.appliedSecondaryModel === settings.secondaryModel) application.textContent = text('applied');
+    else if (settings.status === 'connected' && settings.primaryModel
+        && settings.appliedPrimaryModel === settings.primaryModel
+        && settings.secondaryModel === '' && settings.appliedSecondaryModel === undefined) application.textContent = text('primaryOnlyApplied');
+    else application.textContent = text(settings.status === 'waiting_kimi_idle' ? 'waitingApplication' : 'unconfirmed');
+    const draft = draftChanges();
+    for (const role of roles) {
+      const code = settings[`${role}OptionsStatus`];
+      const message = Object.keys(draft).some(field => field.startsWith(role)) ? text('dirtyOptions')
+        : localize(Object.hasOwn(optionStatusNames, code) ? optionStatusNames[code] : copy.optionsUnconfirmed);
+      document.getElementById(`${role}-options-status`).textContent = `${text(`${role}Options`)} ${message}`;
+    }
+  }
+  function render(value, draft = {}, preserveNative = false) {
+    optionRoles = roles.filter(role => Object.hasOwn(value, `${role}ReasoningEffort`) && Object.hasOwn(value, `${role}ContextTokens`));
+    settings = { ...value };
+    for (const field of fields) {
+      settings[field] ??= defaults[field];
+      selection[field] = field in draft ? draft[field] : settings[field];
+    }
+    inputs = [];
+    fillModels(primaryList, 'primaryModel'); fillModels(secondaryList, 'secondaryModel');
+    fillOptions();
+    renderNative(value, preserveNative);
+    modelsHint.textContent = text(!settings.enabled ? 'connectFirst' : settings.models.length ? 'modelsHint' : 'noModels');
+    connection.textContent = localize(Object.hasOwn(statusNames, settings.status) ? statusNames[settings.status] : copy.unknownStatus);
+    updateControls(); showApplication();
+  }
+  async function request(method, body) {
+    let response;
+    try {
+      response = await fetch(new URL('api/settings', document.baseURI), {
+        method, credentials: 'omit', cache: 'no-store',
+        headers: { '__KIMI_SETTINGS_HEADER__': token, ...(body ? { 'content-type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch { throw Object.assign(new Error(), { code: 'unreachable' }); }
+    let value;
+    try { value = await response.json(); } catch { throw Object.assign(new Error(), { code: 'unreachable' }); }
+    if (!response.ok) throw Object.assign(new Error(), { code: value.error });
+    return value;
+  }
+  async function run(method) {
+    if (busy) return;
+    const patch = changes(), draft = draftChanges(), preserveNative = method === 'GET' || nativeDirty();
+    if (method === 'POST' && !canSave(patch)) return;
+    busy = true; updateControls(); tell(text(method === 'POST' ? 'saving' : 'refreshing'));
+    try {
+      const value = await request(method, method === 'POST' ? patch : undefined);
+      render(value, method === 'GET' ? draft : {}, preserveNative);
+      tell(text(method === 'POST' ? 'saved' : dirty() ? 'refreshedDraft' : 'refreshed'));
+    } catch (error) {
+      tell(errorText(error.code) + (dirty() ? text('kept') : ''), true);
+    } finally { busy = false; updateControls(); showApplication(); }
+  }
+  async function runNative() {
+    if (busy) return;
+    const patch = nativePreparationRequired() && !nativeDirty() ? { mode: 'native' } : nativeDraft();
+    const draft = draftChanges();
+    if (!patch || (!nativeDirty() && !nativePreparationRequired())
+        || (nativeMode === 'native' && !followsVisible() && nativeSelected.size === 0)) return;
+    busy = true; updateControls(); tell(text('nativeSaving'));
+    try {
+      const value = await request('POST', { nativeMenu: patch });
+      nativeReleasePending = value.nativeMenu?.status?.state === 'native_menu_release_pending';
+      render(value, draft);
+      tell(text(nativeReleasePending ? 'nativeReleasePending' : 'nativeSaved'));
+    } catch (error) {
+      tell(errorText(error.code) + (nativeDirty() ? text('kept') : ''), true);
+    } finally { busy = false; updateControls(); showApplication(); }
+  }
+  let checkingNativeProgress = false;
+  setInterval(async () => {
+    const current = settings?.nativeMenu;
+    if (document.hidden || busy || checkingNativeProgress || current?.requested?.mode !== 'native'
+        || current.status.state === 'ready') return;
+    checkingNativeProgress = true;
+    try {
+      const view = await request('GET');
+      if (!busy && settings?.nativeMenu === current && view.nativeMenu) {
+        const keepDraft = nativeDirty();
+        settings.nativeMenu = view.nativeMenu;
+        renderNative(view, keepDraft);
+        updateNativeControls();
+      }
+    } catch { /* Preserve the last visible state until the next check. */ }
+    finally { checkingNativeProgress = false; }
+  }, 3000);
+  function changed() {
+    updateControls(); showApplication();
+    const error = roles.flatMap(role => Object.values(validation(role))).find(Boolean);
+    tell(error || (!selection.primaryModel && settings?.enabled ? text('choosePrimary') : dirty() ? text('dirty') : ''), !!error);
+  }
+  for (const role of roles) {
+    const tokens = document.getElementById(`${role}-context-tokens`);
+    tokens.addEventListener('input', () => {
+      if (tokens.disabled || busy) return;
+      selection[`${role}ContextTokens`] = tokens.value; changed();
+    });
+  }
+  nativeEnabled.addEventListener('change', () => {
+    if (nativeEnabled.disabled || busy) return;
+    nativeMode = nativeEnabled.checked ? 'native' : 'fixed';
+    nativeChanged();
+  });
+  nativeSave.addEventListener('click', () => { void runNative(); });
+  document.getElementById('settings-form').addEventListener('submit', event => {
+    event.preventDefault(); if (!save.disabled) void run('POST');
+  });
+  refresh.addEventListener('click', () => { void run('GET'); });
+  void run('GET');
+})();
+</script>
+</body>
+</html>
