@@ -434,6 +434,7 @@ function parseOwnershipManifest(value) {
     schemaVersion: OWNERSHIP_MANIFEST_VERSION,
     connectionId: NATIVE_MENU_CONNECTION_ID,
     connectionFingerprint: value.connectionFingerprint,
+    ...(/^[a-f0-9]{64}$/.test(textOf(value.credentialDigest)) ? { credentialDigest: value.credentialDigest } : {}),
     models: models.map(row => ({ id: row.id, fingerprint: row.fingerprint })),
     lastRevision: cleanText(value.lastRevision, 256),
     updatedAt: Number.isSafeInteger(value.updatedAt) ? value.updatedAt : 0,
@@ -683,11 +684,12 @@ async function persistOwnership(ownership, {
   };
 }
 
-function ownershipManifest({ connection, models, revision, now: updatedAt }) {
+function ownershipManifest({ connection, models, revision, credentialDigest, now: updatedAt }) {
   return {
     schemaVersion: OWNERSHIP_MANIFEST_VERSION,
     connectionId: NATIVE_MENU_CONNECTION_ID,
     connectionFingerprint: fingerprint(comparableConnection(connection)),
+    ...(credentialDigest ? { credentialDigest } : {}),
     models: models.map(model => ({
       id: model.id,
       fingerprint: fingerprint(comparableModel(model)),
@@ -1909,7 +1911,7 @@ export function createNativeMenuCompanion({
     });
   }
 
-  async function syncOnce(input) {
+  async function syncOnce(input, { reusedEndpoint } = {}) {
     const desiredInput = normalizeSyncInput(input);
     const desired = {
       ...desiredInput,
@@ -2009,7 +2011,13 @@ export function createNativeMenuCompanion({
       });
       const desiredManifest = manifestForDesired(desired, snapshot.revision, now());
       const configurationUnchanged = manifestMatchesSnapshot(snapshot, desiredManifest);
-      const credentialUnchanged = apiKeyDigest === desiredKeyDigest;
+      const sameDaemon = reusedEndpoint?.pid === inspected.endpoint.pid
+        && reusedEndpoint.url === inspected.endpoint.url
+        && reusedEndpoint.buildId === inspected.endpoint.buildId;
+      const savedConnection = snapshot.connections.find(row => row.id === NATIVE_MENU_CONNECTION_ID);
+      const credentialUnchanged = apiKeyDigest === desiredKeyDigest
+        || (sameDaemon && ownership.manifest?.credentialDigest === desiredKeyDigest
+          && ownership.manifest.lastRevision === snapshot.revision && savedConnection?.apiKeySet === true);
       const managedTakeoverActive = ownership.takeover.managed === true
         && snapshot.autoTakeover;
       const takeoverBaseline = desired.managed
@@ -2032,6 +2040,7 @@ export function createNativeMenuCompanion({
         }
         const reportingManaged = snapshot.autoTakeover
           && (desired.managed || ownership.takeover.managed === true);
+        apiKeyDigest = desiredKeyDigest;
         releasedForeignFingerprint = '';
         return publicReadyStatus({
           ...snapshot,
@@ -2110,6 +2119,7 @@ export function createNativeMenuCompanion({
             connection: verified.connection,
             models: verified.models,
             revision: current.revision,
+            credentialDigest: desiredKeyDigest,
             now: now(),
           });
 
@@ -2135,7 +2145,7 @@ export function createNativeMenuCompanion({
           }
 
           await persistOwnership(ownership, {
-            manifest,
+            manifest: { ...manifest, lastRevision: current.revision },
             pending: null,
             takeover: {
               managed: true,
@@ -2265,6 +2275,7 @@ export function createNativeMenuCompanion({
         connection: verified.connection,
         models: verified.models,
         revision: after.revision,
+        credentialDigest: desiredKeyDigest,
         now: now(),
       });
       await persistOwnership(ownership, { manifest, pending: null });
@@ -2291,8 +2302,8 @@ export function createNativeMenuCompanion({
     });
   }
 
-  async function sync(input) {
-    return enqueue(() => syncOnce(input));
+  async function sync(input, options) {
+    return enqueue(() => syncOnce(input, options));
   }
 
   async function resumeManagedWorkspace(input) {

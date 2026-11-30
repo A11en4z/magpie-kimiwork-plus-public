@@ -8,6 +8,7 @@ import { nativeCatalogHasStaleModels } from './native-menu-companion.mjs';
 
 export const NATIVE_MENU_SUPERVISOR_STATE_FILE = 'native-menu-supervisor.json';
 export const NATIVE_MENU_SUPERVISOR_LOCK_FILE = 'native-menu-supervisor.lock';
+export const NATIVE_MENU_HANDOFF_DIR = 'native-menu-handoff';
 export const KWP_SERVICE_LABEL = 'dev.kimi-work-plus.daemon';
 export const MAGPIE_MANAGED_STARTUP_VALUE = 'Magpie.NativeMenuSupervisor';
 
@@ -28,6 +29,14 @@ const DEFAULT_LOCK_STALE_MS = 60000;
 const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const SAFE_CODE = /^[a-z][a-z0-9_]{0,100}$/;
 const SAFE_BUILD_ID = /^[A-Za-z0-9._+-]{1,160}$/;
+const HANDOFF_SCHEMA_VERSION = 1;
+const HANDOFF_ID = /^[a-f0-9]{16,64}$/i;
+const HANDOFF_REQUEST_FILE = /^request-[a-f0-9]{32}\.json$/i;
+const HANDOFF_TASK_PREFIX = 'Magpie.KimiWork.Handoff.';
+const DEFAULT_HANDOFF_TIMEOUT_MS = 30000;
+const DEFAULT_WORKER_EXIT_TIMEOUT_MS = 60000;
+const MAX_HANDOFF_JOINS = 3;
+const HANDOFF_MARKER = Symbol('native_menu_handoff');
 const ENDPOINT_KEY = /^[a-f0-9]{64}$/i;
 const OWNER_TOKEN = /^[a-f0-9]{64}$/;
 const HEALTH_STATES = new Set(['running']);
@@ -37,8 +46,9 @@ const RECOVERABLE_HEALTH_ERRORS = new Set([
 const ROUTE_IDENTITY_REASON = 'base_url_changed';
 const MAGPIE_NATIVE_CONNECTION_ID = 'magpie-native-menu';
 
-// Magpie's plugin host exits synchronously. Keep Windows process handles so
-// the daemon cannot outlive its host or stop a replacement daemon.
+// Legacy host-bound watcher kept for injected runners that do not provide the
+// scheduled-task surface: it keeps Windows process handles so the daemon
+// cannot outlive its host or stop a replacement daemon.
 const OWNED_DAEMON_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 $owner = [Diagnostics.Process]::GetProcessById([int]$config.owner)
@@ -242,7 +252,28 @@ function bundledOwnershipIsValid(value) {
     && Number.isSafeInteger(value.hostPid) && value.hostPid > 0
     && Number.isSafeInteger(value.watcherPid) && value.watcherPid > 0
     && Number.isSafeInteger(value.daemonPid) && value.daemonPid > 0
-    && text(value.buildId, 160) && SAFE_BUILD_ID.test(value.buildId);
+    && text(value.buildId, 160) && SAFE_BUILD_ID.test(value.buildId)
+    && (value.generation === undefined || HANDOFF_ID.test(value.generation))
+    && (value.instanceId === undefined || HANDOFF_ID.test(value.instanceId))
+    && (value.workerPid === undefined
+      || (Number.isSafeInteger(value.workerPid) && value.workerPid > 0))
+    && (value.workerStartTime === undefined
+      || (Number.isSafeInteger(value.workerStartTime) && value.workerStartTime > 0))
+    && (value.adoptable === undefined || typeof value.adoptable === 'boolean');
+}
+
+function handoffOwnershipIsV2(ownership) {
+  return bundledOwnershipIsValid(ownership)
+    && HANDOFF_ID.test(ownership.generation)
+    && HANDOFF_ID.test(ownership.instanceId);
+}
+
+function handoffAckMatches(ack, request) {
+  return isObject(ack) && ack.schemaVersion === HANDOFF_SCHEMA_VERSION
+    && ack.requestId === request.requestId
+    && ack.instanceId === request.instanceId
+    && ack.generation === request.generation
+    && Number.isSafeInteger(ack.ackedAt);
 }
 
 function supervisorLeaseIsValid(value) {
@@ -934,6 +965,11 @@ async function ensurePortableStartup({
 }
 
 function defaultRunner({ launchTimeoutMs }) {
+  const quoted = value => `'${String(value).replaceAll("'", "''")}'`;
+  const runWindowsCommand = (script, timeout) => execFileAsync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(`$ErrorActionPreference = 'Stop'; ${script}`, 'utf16le').toString('base64'),
+  ], { windowsHide: true, timeout, maxBuffer: 64 * 1024 });
   return {
     async inspectInstallation({ binary, companion }) {
       const [daemon, app] = await Promise.all([lstatOrNull(binary), lstatOrNull(companion)]);
@@ -968,6 +1004,77 @@ function defaultRunner({ launchTimeoutMs }) {
           resolve({ pid: owner.pid || 0 });
         });
       });
+    },
+    async createScheduledTask({ name, execute, argument }) {
+      // On-demand task without triggers, interactive session, limited token:
+      // the worker runs as the current user at lowest privilege and stays out
+      // of the Magpie Job Object.
+      const script = [
+        "$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()",
+        "if ($identity.User.Value.EndsWith('-500')) { throw 'Built-in Administrator cannot run a limited task.' }",
+        `$action = New-ScheduledTaskAction -Execute ${quoted(execute)} -Argument ${quoted(argument)}`,
+        '$principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited',
+        `$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`,
+        `Register-ScheduledTask -TaskName ${quoted(name)} -Action $action -Principal $principal -Settings $settings -Force | Out-Null`,
+      ].join('; ');
+      try {
+        await runWindowsCommand(script, DEFAULT_OPERATION_TIMEOUT_MS);
+      } catch {
+        throw fail('native_menu_supervisor_handoff_task_failed');
+      }
+    },
+    async launchViaDesktop({ execute, argument }) {
+      const script = [
+        "$shell = New-Object -ComObject Shell.Application",
+        '$hwnd = 0',
+        '$desktop = $shell.Windows().FindWindowSW(0, 0, 8, [ref]$hwnd, 1)',
+        "if (!$desktop -or !$hwnd) { throw 'Interactive desktop is unavailable.' }",
+        `$desktop.Document.Application.ShellExecute(${quoted(execute)}, ${quoted(argument)}, ${quoted(path.dirname(execute))}, 'open', 0)`,
+      ].join('; ');
+      try {
+        await runWindowsCommand(script, DEFAULT_OPERATION_TIMEOUT_MS);
+      } catch {
+        throw fail('native_menu_supervisor_handoff_desktop_failed');
+      }
+    },
+    async runScheduledTask({ name }) {
+      try {
+        await runWindowsCommand(`Start-ScheduledTask -TaskName ${quoted(name)}`, DEFAULT_REQUEST_TIMEOUT_MS);
+      } catch {
+        throw fail('native_menu_supervisor_handoff_task_failed');
+      }
+    },
+    async deleteScheduledTask({ name }) {
+      try {
+        await execFileAsync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-EncodedCommand',
+          Buffer.from(
+            `Unregister-ScheduledTask -TaskName '${name.replaceAll("'", "''")}' -Confirm:$false -ErrorAction SilentlyContinue`,
+            'utf16le',
+          ).toString('base64'),
+        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+      } catch { /* The task may already be gone. */ }
+    },
+    async stopScheduledTask({ name }) {
+      try {
+        await execFileAsync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-EncodedCommand',
+          Buffer.from(
+            `Stop-ScheduledTask -TaskName '${name.replaceAll("'", "''")}' -ErrorAction SilentlyContinue`,
+            'utf16le',
+          ).toString('base64'),
+        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+      } catch { /* Best effort while aborting a pending instance. */ }
+    },
+    async processStartTime(pid) {
+      const script = `$p = Get-Process -Id ${pid} -ErrorAction Stop; [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write($p.StartTime.ToUniversalTime().ToString('o'))`;
+      try {
+        const { stdout } = await execFileAsync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
+        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+        const parsed = Date.parse(String(stdout).trim());
+        return Number.isFinite(parsed) ? parsed : null;
+      } catch { return null; }
     },
     spawnBackground({ binary, args, cwd, env }) {
       return new Promise((resolve, reject) => {
@@ -1073,6 +1180,13 @@ export function createNativeMenuSupervisor({
   lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
   lockPollIntervalMs = DEFAULT_LOCK_POLL_INTERVAL_MS,
   lockStaleMs = DEFAULT_LOCK_STALE_MS,
+  handoffTimeoutMs = DEFAULT_HANDOFF_TIMEOUT_MS,
+  workerExitTimeoutMs = DEFAULT_WORKER_EXIT_TIMEOUT_MS,
+  bridgeReadyTimeoutMs = 15000,
+  stopGraceMs = 30000,
+  handoffWorkerModule = fileURLToPath(new URL('./native-menu-handoff.mjs', import.meta.url)),
+  bridgeModule = fileURLToPath(new URL('./native-menu-bridge.mjs', import.meta.url)),
+  workerRuntime = process.execPath,
   now = Date.now,
   sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
   unlinkLeaseFile = file => fs.unlink(file),
@@ -1084,6 +1198,11 @@ export function createNativeMenuSupervisor({
   if (!Number.isSafeInteger(lockTimeoutMs) || lockTimeoutMs <= 0
       || !Number.isSafeInteger(lockPollIntervalMs) || lockPollIntervalMs <= 0
       || !Number.isSafeInteger(lockStaleMs) || lockStaleMs <= 0) {
+    throw fail('native_menu_supervisor_lock_config_invalid');
+  }
+  if (!Number.isSafeInteger(handoffTimeoutMs) || handoffTimeoutMs <= 0
+      || !Number.isSafeInteger(workerExitTimeoutMs) || workerExitTimeoutMs <= 0
+      || !Number.isSafeInteger(stopGraceMs) || stopGraceMs <= 0) {
     throw fail('native_menu_supervisor_lock_config_invalid');
   }
   if (typeof unlinkLeaseFile !== 'function') {
@@ -1100,6 +1219,13 @@ export function createNativeMenuSupervisor({
   );
   const defaultRunnerValue = defaultRunner({ launchTimeoutMs });
   const runner = { ...defaultRunnerValue, ...runnerOverrides };
+  // Runners that only provide the pre-handoff spawn surface keep the legacy
+  // host-bound daemon path; scheduled-task runners get the .14 handoff flow.
+  const handoffCapable = bundledDaemon != null
+    && (typeof runnerOverrides.createScheduledTask === 'function'
+      || (typeof defaultRunnerValue.createScheduledTask === 'function'
+        && runnerOverrides.createScheduledTask !== null
+        && typeof runnerOverrides.spawnOwnedDaemon !== 'function'));
   let lastStatus = status('native_menu_supervisor_not_checked', 'none');
   let inFlight;
   let released = false;
@@ -1392,7 +1518,12 @@ export function createNativeMenuSupervisor({
       && left.hostPid === right.hostPid
       && left.watcherPid === right.watcherPid
       && left.daemonPid === right.daemonPid
-      && left.buildId === right.buildId;
+      && left.buildId === right.buildId
+      && left.generation === right.generation
+      && left.instanceId === right.instanceId
+      && left.workerPid === right.workerPid
+      && left.workerStartTime === right.workerStartTime
+      && left.adoptable === right.adoptable;
   }
 
   async function bundledCandidateOwnershipState(candidate, definition, ownershipRead) {
@@ -1478,7 +1609,765 @@ export function createNativeMenuSupervisor({
       .catch(() => { throw fail('native_menu_bundled_stop_pending'); });
   }
 
-  async function runEnsure() {
+  async function waitForPidExit(pid, definition, timeoutMs = workerExitTimeoutMs) {
+    const deadline = now() + timeoutMs;
+    do {
+      const process = await processStatus(pid);
+      if (process.state === 'dead') return;
+      if (definition && process.state === 'alive'
+          && !sameWindowsPath(process.executable, definition.binary)) return;
+      if (now() >= deadline) break;
+      await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - now())));
+    } while (now() < deadline);
+    throw fail('native_menu_bundled_stop_pending');
+  }
+
+  const handoffRootDir = () => path.join(resolvedStateDir, NATIVE_MENU_HANDOFF_DIR);
+  const handoffInstanceDir = instanceId => path.join(handoffRootDir(), instanceId);
+  const handoffTaskName = instanceId => `${HANDOFF_TASK_PREFIX}${instanceId}`;
+
+  function handoffInstanceView(ownership) {
+    return {
+      generation: ownership?.generation || undefined,
+      instanceId: ownership?.instanceId || undefined,
+    };
+  }
+
+  function validHandoffRequest(raw, file) {
+    if (!isObject(raw) || raw.schemaVersion !== HANDOFF_SCHEMA_VERSION
+        || !HANDOFF_ID.test(raw.requestId || '') || !HANDOFF_ID.test(raw.instanceId || '')
+        || !HANDOFF_ID.test(raw.generation || '')
+        || !['spawn', 'attach', 'adopt'].includes(raw.kind)
+        || !Number.isSafeInteger(raw.createdAt) || !Number.isSafeInteger(raw.expiresAt)) {
+      return null;
+    }
+    return { file, request: copy(raw) };
+  }
+
+  async function listPendingHandoffRequests({ includeExpired = false } = {}) {
+    const root = handoffRootDir();
+    const names = await fs.readdir(root).catch(() => []);
+    const pending = [];
+    for (const name of names) {
+      const directory = path.join(root, name);
+      const info = await lstatOrNull(directory).catch(() => null);
+      if (!info || !info.isDirectory() || info.isSymbolicLink()) continue;
+      const files = await fs.readdir(directory).catch(() => []);
+      for (const file of files) {
+        if (!HANDOFF_REQUEST_FILE.test(file)) continue;
+        const loaded = await readSecureJSON(path.join(directory, file)).catch(() => null);
+        const entry = loaded && !loaded.missing
+          ? validHandoffRequest(loaded.value, path.join(directory, file)) : null;
+        if (entry && (includeExpired || entry.request.expiresAt > now())
+            && (entry.request.kind === 'spawn' || entry.request.kind === 'attach')) {
+          pending.push(entry);
+        }
+      }
+    }
+    return pending.sort((left, right) => left.request.createdAt - right.request.createdAt);
+  }
+
+  async function workerProcessState(ownership) {
+    if (!Number.isSafeInteger(ownership?.workerPid) || ownership.workerPid <= 0) return 'dead';
+    const process = await processStatus(ownership.workerPid);
+    if (process.state === 'check_failed') return 'check_failed';
+    if (process.state !== 'alive') return 'dead';
+    if (Number.isSafeInteger(ownership.workerStartTime)
+        && typeof runner.processStartTime === 'function') {
+      const startedAt = await runner.processStartTime(ownership.workerPid).catch(() => null);
+      if (Number.isFinite(startedAt)
+          && Math.abs(startedAt - ownership.workerStartTime) > 1000) return 'dead';
+    }
+    return 'alive';
+  }
+
+  function handoffRequestBase(kind, ownership, requestId) {
+    return {
+      schemaVersion: HANDOFF_SCHEMA_VERSION,
+      kind,
+      requestId,
+      instanceId: ownership?.instanceId || randomBytes(8).toString('hex'),
+      generation: ownership?.generation || randomBytes(8).toString('hex'),
+      createdAt: now(),
+      expiresAt: now() + handoffTimeoutMs,
+      stateDir: resolvedStateDir,
+      hostPid: process.pid,
+      hostStartTime: 0,
+      ownerToken,
+      supervisorModule: fileURLToPath(import.meta.url),
+    };
+  }
+
+  let hostStartTimeCache;
+  async function selfProcessStartTime() {
+    if (hostStartTimeCache === undefined) {
+      hostStartTimeCache = typeof runner.processStartTime === 'function'
+        ? (await runner.processStartTime(process.pid).catch(() => 0)) || 0 : 0;
+    }
+    return hostStartTimeCache;
+  }
+
+  function handoffBridgeRequest() {
+    if (!text(bridgeModule, 32768)) return null;
+    return {
+      module: bridgeModule,
+      pluginStateDir: resolvedStateDir,
+      execPath: workerRuntime,
+      readyTimeoutMs: bridgeReadyTimeoutMs,
+    };
+  }
+
+  function handoffReleaseRequest(definition) {
+    return {
+      module: fileURLToPath(new URL('./native-menu-companion.mjs', import.meta.url)),
+      daemonStateDir: definition.stateDir,
+      connectionFile: path.join(resolvedStateDir, 'connection.json'),
+      execPath: workerRuntime,
+      timeoutMs: 30000,
+    };
+  }
+
+  function handoffMarker(value) {
+    return { [HANDOFF_MARKER]: true, ...value };
+  }
+
+  async function spawnOrJoinHandoff(definition, { adoptOnly, ownershipRead }) {
+    if (adoptOnly) {
+      return finish(status('native_menu_supervisor_instance_absent', 'none', undefined, {
+        installation: installationView(definition),
+      }), { persist: false });
+    }
+    const pending = await listPendingHandoffRequests();
+    if (pending.length) {
+      const target = pending[0];
+      return handoffMarker({ kind: 'join', dir: path.dirname(target.file), request: target.request });
+    }
+    const request = {
+      ...handoffRequestBase('spawn', null, randomBytes(16).toString('hex')),
+      daemonPid: 0,
+      binary: definition.binary,
+      daemonStateDir: definition.stateDir,
+      hostStartTime: await selfProcessStartTime(),
+      bridge: handoffBridgeRequest(),
+      release: handoffReleaseRequest(definition),
+    };
+    const taskName = handoffTaskName(request.instanceId);
+    request.taskName = taskName;
+    const dir = handoffInstanceDir(request.instanceId);
+    // Re-run the bundled binary verification immediately before publishing
+    // the reservation so the image the worker will spawn is path-and-digest
+    // checked on every fresh start, including respawns after cleanup.
+    if (typeof bundledDaemon?.prepare === 'function') {
+      const verified = await bundledDaemon.prepare().catch(() => null);
+      if (!verified || !sameWindowsPath(verified.binary, definition.binary)) {
+        return finish(status(
+          'native_menu_supervisor_installation_unverified',
+          'repair_installation',
+          'installation_unverified',
+        ));
+      }
+    }
+    // The reservation lands inside the lease, so a second host entering after
+    // this lease releases sees the pending spawn and joins instead of
+    // launching a duplicate instance.
+    await writeHandoffRequestFile(dir, request);
+    return handoffMarker({
+      kind: 'spawn',
+      dir,
+      taskName,
+      definition,
+      priorOwnership: ownershipRead?.state === 'present' ? ownershipRead.ownership : null,
+      request,
+    });
+  }
+
+  async function recoverUncommittedHandoff(definition, candidate) {
+    for (const { file, request: bootstrap } of await listPendingHandoffRequests({ includeExpired: true })) {
+      const dir = path.dirname(file);
+      const ack = await readHandoffAck(dir, bootstrap);
+      if (!ack || ack.daemonPid !== candidate.endpoint.pid
+          || await verifyWorkerAck(ack, bootstrap) !== 'alive') continue;
+      const ownership = {
+        owned: true,
+        ownerToken: bootstrap.ownerToken,
+        hostPid: bootstrap.hostPid,
+        watcherPid: ack.watcherPid,
+        daemonPid: ack.daemonPid,
+        buildId: definition.buildId,
+        generation: bootstrap.generation,
+        instanceId: bootstrap.instanceId,
+        workerPid: ack.workerPid,
+        workerStartTime: ack.workerStartTime,
+        adoptable: true,
+      };
+      const request = {
+        ...handoffRequestBase('adopt', ownership, randomBytes(16).toString('hex')),
+        daemonPid: ack.daemonPid,
+        daemonStateDir: definition.stateDir,
+        binary: definition.binary,
+        hostStartTime: await selfProcessStartTime(),
+      };
+      try { await writeHandoffRequestFile(dir, request); }
+      catch { continue; }
+      return handoffMarker({
+        kind: 'recover', dir, definition, ownership, request, priorOwnership: null,
+      });
+    }
+    return null;
+  }
+
+  async function writeHandoffRequestFile(dir, request) {
+    const file = path.join(dir, `request-${request.requestId}.json`);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    try {
+      await fs.writeFile(file, `${JSON.stringify(request)}\n`, {
+        encoding: 'utf8', flag: 'wx', mode: 0o600,
+      });
+    } catch (error) {
+      if (error?.code === 'EEXIST') throw fail('native_menu_supervisor_handoff_conflict');
+      throw fail('native_menu_supervisor_handoff_failed');
+    }
+    return file;
+  }
+
+  async function readHandoffAck(dir, request) {
+    const loaded = await readSecureJSON(path.join(dir, `ack-${request.requestId}.json`), 16 * 1024)
+      .catch(() => null);
+    if (!loaded || loaded.missing || !handoffAckMatches(loaded.value, request)) return null;
+    return loaded.value;
+  }
+
+  async function waitForHandoffAck(dir, request, deadline) {
+    do {
+      const ack = await readHandoffAck(dir, request);
+      if (ack) return ack;
+      if (now() >= deadline) break;
+      await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - now())));
+    } while (now() < deadline);
+    return null;
+  }
+
+  async function abandonHandoffInstance(dir, taskName) {
+    // Never Stop-ScheduledTask: halting the worker mid-flight could strand a
+    // daemon without its controlled handle cleanup. Removing the instance
+    // directory is the abort signal the worker answers with self-teardown.
+    if (taskName) {
+      await runner.deleteScheduledTask?.({ name: taskName }).catch(() => {});
+    }
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const error = await fs.rm(dir, { recursive: true, force: true }).catch(e => e);
+      if (!error || !(await lstatOrNull(dir))) return;
+      await sleep(Math.min(50 * (attempt + 1), 200));
+    }
+  }
+
+  async function markOwnershipClosed(ownershipRead) {
+    const closed = { ...ownershipRead.ownership, adoptable: false };
+    await persistSupervisorState(lastStatus, closed);
+    const confirmed = await readBundledOwnership();
+    if (confirmed.state !== 'present'
+        || confirmed.ownership.adoptable !== false
+        || confirmed.ownership.generation !== ownershipRead.ownership.generation) {
+      throw fail('native_menu_bundled_stop_pending');
+    }
+    return closed;
+  }
+
+  async function writeStopRequest(dir, ownership) {
+    const requestId = randomBytes(16).toString('hex');
+    const file = path.join(dir, `stop-${requestId}.json`);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => {});
+    await fs.writeFile(file, `${JSON.stringify({
+      schemaVersion: HANDOFF_SCHEMA_VERSION,
+      kind: 'stop',
+      requestId,
+      instanceId: ownership.instanceId,
+      generation: ownership.generation,
+      createdAt: now(),
+      graceMs: stopGraceMs,
+    })}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    return requestId;
+  }
+
+  // Completes the stop of an instance whose worker is gone or whose gate is
+  // closed. Only the recorded daemon pid may be stopped: the authenticated
+  // endpoint stop runs when the endpoint still belongs to that pid, otherwise
+  // the state-dir self-terminate is used. Directory and task cleanup follow.
+  async function settleAbandonedInstance(definition, ownership, candidate) {
+    const dir = handoffInstanceDir(ownership.instanceId);
+    const ownsCandidate = (candidate.kind === 'ready' || candidate.kind === 'unready')
+      && candidate.endpoint.pid === ownership.daemonPid;
+    const endpointOccupied = (candidate.kind === 'ready' || candidate.kind === 'unready')
+      && !ownsCandidate;
+    if (endpointOccupied) {
+      return finish(status(
+        'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+        'native_menu_supervisor_ownership_unverified',
+        { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+      ), { persist: false });
+    }
+    const daemon = await settledProcessStatus(ownership.daemonPid);
+    if (daemon.state === 'check_failed') {
+      return finish(status(
+        'native_menu_supervisor_start_timeout', 'retry',
+        'native_menu_supervisor_process_check_failed',
+        { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+      ));
+    }
+    if (daemon.state === 'alive' && sameWindowsPath(daemon.executable, definition.binary)) {
+      try {
+        if (ownsCandidate && candidate.kind === 'ready') {
+          const result = await responseJSON(
+            fetchImpl,
+            requestTimeoutMs,
+            candidate.endpoint,
+            '/api/daemon/stop',
+            { method: 'POST', body: {} },
+          );
+          if (result?.operation?.state !== 'stopping') {
+            throw fail('native_menu_bundled_stop_pending');
+          }
+        } else {
+          await runner.spawnBackground({
+            binary: definition.binary,
+            args: ['--terminate-daemon', '--state-dir', definition.stateDir],
+            cwd: definition.root,
+            env,
+          });
+        }
+        await waitForPidExit(ownership.daemonPid, definition, startTimeoutMs);
+      } catch {
+        return finish(status(
+          'native_menu_supervisor_start_failed', 'retry',
+          'native_menu_bundled_stop_pending',
+          {
+            installation: installationView(definition),
+            endpoint: endpointView(candidate.endpoint),
+          },
+        ));
+      }
+    }
+    await abandonHandoffInstance(dir, handoffTaskName(ownership.instanceId));
+    await persistSupervisorState(lastStatus, null);
+    return null;
+  }
+
+  // Dispatch for handoff-era (v2) ownership and unowned instances. Returns a
+  // status, a handoff marker for execution outside the lease, or null to fall
+  // through to the pre-handoff ownership path.
+  async function runBundledDispatch(definition, candidate, { adoptOnly, joins }) {
+    const ownershipRead = await readBundledOwnership();
+    if (ownershipRead.state === 'unreadable'
+        || (ownershipRead.state === 'present'
+          && !bundledOwnershipIsValid(ownershipRead.ownership))) {
+      return finish(status(
+        'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+        'native_menu_supervisor_ownership_unverified',
+        { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+      ), { persist: false });
+    }
+    const ownership = ownershipRead.state === 'present' ? ownershipRead.ownership : null;
+    if (ownership && !handoffOwnershipIsV2(ownership)) return null;
+    if (!ownership) {
+      if (candidate.kind === 'ready') {
+        const recovered = await recoverUncommittedHandoff(definition, candidate);
+        if (recovered) return recovered;
+      }
+      if (candidate.kind === 'ready' || candidate.kind === 'unready') {
+        return finish(status(
+          'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+          'native_menu_supervisor_ownership_unverified',
+          { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+        ), { persist: false });
+      }
+      return spawnOrJoinHandoff(definition, { adoptOnly, ownershipRead });
+    }
+    if (ownership.buildId !== definition.buildId) {
+      const settled = await settleAbandonedInstance(definition, ownership, candidate);
+      return settled ?? spawnOrJoinHandoff(definition, { adoptOnly, ownershipRead });
+    }
+    const worker = await workerProcessState(ownership);
+    if (worker === 'check_failed') {
+      return finish(status(
+        'native_menu_supervisor_start_timeout', 'retry',
+        'native_menu_supervisor_process_check_failed',
+        { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+      ));
+    }
+    const ownsCandidate = (candidate.kind === 'ready' || candidate.kind === 'unready')
+      && candidate.endpoint.pid === ownership.daemonPid;
+
+    if (worker === 'alive') {
+      if (ownership.adoptable === false) {
+        return finish(status(
+          'native_menu_supervisor_stopping', 'wait', 'native_menu_supervisor_stopping',
+          {
+            installation: installationView(definition),
+            endpoint: endpointView(candidate.endpoint),
+            ...handoffInstanceView(ownership),
+          },
+        ), { persist: false });
+      }
+      if (ownsCandidate && candidate.kind === 'ready') {
+        const self = ownership.ownerToken === ownerToken && ownership.hostPid === process.pid;
+        if (self) {
+          return finish(status('native_menu_supervisor_ready', 'reuse', undefined, {
+            ...liveView(definition, candidate.endpoint, candidate, startupView(definition)),
+            spawned: false,
+            reused: true,
+            resumed: false,
+            ...handoffInstanceView(ownership),
+          }), { persist: false });
+        }
+      const request = {
+        ...handoffRequestBase('adopt', ownership, randomBytes(16).toString('hex')),
+        daemonPid: ownership.daemonPid,
+        daemonStateDir: definition.stateDir,
+        binary: definition.binary,
+        hostStartTime: await selfProcessStartTime(),
+      };
+      const dir = handoffInstanceDir(ownership.instanceId);
+      try {
+        await writeHandoffRequestFile(dir, request);
+      } catch {
+        return finish(status(
+          'native_menu_supervisor_instance_pending', 'wait',
+          'native_menu_supervisor_handoff_conflict',
+          { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+        ), { persist: false });
+      }
+      return handoffMarker({
+        kind: 'adopt',
+        dir,
+        definition,
+        ownership,
+        request,
+      });
+      }
+      if (ownsCandidate && candidate.kind === 'unready') {
+        if (RECOVERABLE_HEALTH_ERRORS.has(candidate.error?.code) && !adoptOnly) {
+          const closed = await markOwnershipClosed(ownershipRead);
+          const dir = handoffInstanceDir(ownership.instanceId);
+          await writeStopRequest(dir, closed);
+          return finish(status(
+            'native_menu_supervisor_recovering', 'retry', 'native_menu_supervisor_recovering',
+          ));
+        }
+        return finish(status(
+          'native_menu_supervisor_instance_pending', 'wait',
+          candidate.error?.code || 'daemon_not_ready',
+          {
+            installation: installationView(definition),
+            endpoint: endpointView(candidate.endpoint),
+            ...handoffInstanceView(ownership),
+          },
+        ), { persist: false });
+      }
+      return finish(status(
+        'native_menu_supervisor_instance_pending', 'wait',
+        'native_menu_supervisor_instance_pending',
+        {
+          installation: installationView(definition),
+          endpoint: endpointView(candidate.endpoint),
+          ...handoffInstanceView(ownership),
+        },
+      ), { persist: false });
+    }
+
+    // worker dead
+    if (ownership.adoptable !== false && ownsCandidate && candidate.kind === 'ready') {
+      const request = {
+        ...handoffRequestBase('attach', ownership, randomBytes(16).toString('hex')),
+        daemonPid: ownership.daemonPid,
+        daemonStateDir: definition.stateDir,
+        binary: definition.binary,
+        taskName: handoffTaskName(ownership.instanceId),
+        hostStartTime: await selfProcessStartTime(),
+        bridge: handoffBridgeRequest(),
+        release: handoffReleaseRequest(definition),
+      };
+      const dir = handoffInstanceDir(ownership.instanceId);
+      try {
+        await writeHandoffRequestFile(dir, request);
+      } catch {
+        return finish(status(
+          'native_menu_supervisor_instance_pending', 'wait',
+          'native_menu_supervisor_handoff_conflict',
+          { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
+        ), { persist: false });
+      }
+      return handoffMarker({
+        kind: 'attach',
+        dir,
+        taskName: handoffTaskName(ownership.instanceId),
+        definition,
+        ownership,
+        request,
+      });
+    }
+    const settled = await settleAbandonedInstance(definition, ownership, candidate);
+    return settled ?? spawnOrJoinHandoff(definition, {
+      adoptOnly, ownershipRead: { state: 'missing' },
+    });
+  }
+
+
+  async function verifyWorkerAck(ack, request) {
+    if (!handoffAckMatches(ack, request) || ack.rejected || ack.stopping === true
+        || ack.daemonHandleHeld !== true
+        || !Number.isSafeInteger(ack.daemonPid) || ack.daemonPid <= 0
+        || !Number.isSafeInteger(ack.workerPid) || ack.workerPid <= 0
+        || !Number.isSafeInteger(ack.watcherPid) || ack.watcherPid <= 0) {
+      return 'invalid';
+    }
+    return workerProcessState({
+      workerPid: ack.workerPid,
+      workerStartTime: ack.workerStartTime,
+    });
+  }
+
+  // The worker owns the real daemon handle. A spawned or attached instance is
+  // only committed once its ack proves the handle, the worker's start time
+  // matches the recorded pid, and the daemon still passes path/build/health.
+  // The commit compares the prior owner captured at request time so an
+  // uncommitted start cannot overwrite a newer record.
+  async function commitHandoffInstance(handoff, ack) {
+    const ownershipRead = await readBundledOwnership();
+    if (ownershipRead.state === 'unreadable') {
+      return finish(status(
+        'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+        'native_menu_supervisor_ownership_unverified',
+        { installation: installationView(handoff.definition) },
+      ), { persist: false });
+    }
+    const current = ownershipRead.state === 'present' ? ownershipRead.ownership : null;
+    if (handoff.kind === 'attach') {
+      if (!sameBundledOwnership(current, handoff.ownership)
+          || current.adoptable === false) {
+        return finish(status(
+          'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+          'native_menu_supervisor_ownership_unverified',
+          { installation: installationView(handoff.definition) },
+        ), { persist: false });
+      }
+    } else if (current || handoff.priorOwnership) {
+      if (!sameBundledOwnership(current, handoff.priorOwnership)) return 'reenter';
+    }
+    const candidate = await waitForReady(handoff.definition);
+    if (candidate.kind !== 'ready' || candidate.endpoint.pid !== ack.daemonPid) {
+      return finish(status(
+        'native_menu_supervisor_start_timeout', 'retry',
+        candidate.error?.code || 'daemon_not_ready',
+        {
+          installation: installationView(handoff.definition),
+          endpoint: endpointView(candidate.endpoint),
+          spawned: handoff.kind === 'spawn',
+        },
+      ));
+    }
+    const resumed = (handoff.kind === 'attach' || handoff.kind === 'recover')
+      && (handoff.kind === 'recover' || (ownershipRead.state === 'present'
+        && ownershipRead.ownership.ownerToken !== ownerToken));
+    const ownership = {
+      owned: true,
+      ownerToken,
+      hostPid: process.pid,
+      watcherPid: ack.watcherPid,
+      daemonPid: candidate.endpoint.pid,
+      buildId: handoff.definition.buildId,
+      generation: handoff.request.generation,
+      instanceId: handoff.request.instanceId,
+      workerPid: ack.workerPid,
+      workerStartTime: Number.isSafeInteger(ack.workerStartTime) ? ack.workerStartTime : undefined,
+      adoptable: true,
+    };
+    await persistSupervisorState(lastStatus, ownership);
+    const persistedRead = await readBundledOwnership();
+    if (persistedRead.state !== 'present'
+        || !sameBundledOwnership(persistedRead.ownership, ownership)
+        || persistedRead.ownership.generation !== ownership.generation
+        || persistedRead.ownership.workerPid !== ownership.workerPid) {
+      return finish(status(
+        'native_menu_supervisor_start_failed', 'retry',
+        'native_menu_supervisor_ownership_persist_failed',
+        { installation: installationView(handoff.definition) },
+      ));
+    }
+    const confirmed = await inspectCandidate(handoff.definition);
+    if (confirmed.kind !== 'ready') {
+      return finish(status(
+        'native_menu_supervisor_start_timeout', 'retry',
+        confirmed.error?.code || 'daemon_not_ready',
+        { installation: installationView(handoff.definition) },
+      ));
+    }
+    return finish(status('native_menu_supervisor_ready',
+      handoff.kind === 'spawn' ? 'start' : 'adopt', undefined, {
+        ...liveView(handoff.definition, confirmed.endpoint, confirmed, startupView(handoff.definition)),
+        spawned: handoff.kind === 'spawn',
+        reused: false,
+        resumed,
+        bridge: isObject(ack.bridge) ? {
+          pid: ack.bridge.pid,
+          ready: ack.bridge.ready === true,
+          ...(text(ack.bridge.reason, 128) ? { reason: ack.bridge.reason } : {}),
+        } : undefined,
+        ...handoffInstanceView(ownership),
+      }), { persist: false });
+  }
+
+  // Adoption of an instance another host generation owns. The worker reaffirms
+  // its real daemon handle through the adopt ack before ownership commits.
+  async function commitHandoffAdopt(handoff, ack) {
+    const ownershipRead = await readBundledOwnership();
+    if (ownershipRead.state !== 'present'
+        || !sameBundledOwnership(ownershipRead.ownership, handoff.ownership)
+        || ownershipRead.ownership.daemonPid !== ack.daemonPid
+        || ownershipRead.ownership.adoptable === false) {
+      return finish(status(
+        'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+        'native_menu_supervisor_ownership_unverified',
+        { installation: installationView(handoff.definition) },
+      ), { persist: false });
+    }
+    const candidate = await inspectCandidate(handoff.definition);
+    if (candidate.kind !== 'ready' || candidate.endpoint.pid !== ack.daemonPid) {
+      return finish(status(
+        'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+        'native_menu_supervisor_ownership_unverified',
+        {
+          installation: installationView(handoff.definition),
+          endpoint: endpointView(candidate.endpoint),
+        },
+      ), { persist: false });
+    }
+    const previous = ownershipRead.ownership;
+    const ownership = {
+      ...previous,
+      ownerToken,
+      hostPid: process.pid,
+      watcherPid: ack.watcherPid,
+      workerPid: ack.workerPid,
+      workerStartTime: Number.isSafeInteger(ack.workerStartTime)
+        ? ack.workerStartTime : previous.workerStartTime,
+    };
+    await persistSupervisorState(lastStatus, ownership);
+    const persistedRead = await readBundledOwnership();
+    if (persistedRead.state !== 'present'
+        || persistedRead.ownership.ownerToken !== ownerToken
+        || persistedRead.ownership.workerPid !== ack.workerPid) {
+      return finish(status(
+        'native_menu_supervisor_start_failed', 'retry',
+        'native_menu_supervisor_ownership_persist_failed',
+        { installation: installationView(handoff.definition) },
+      ));
+    }
+    return finish(status('native_menu_supervisor_ready', 'adopt', undefined, {
+      ...liveView(handoff.definition, candidate.endpoint, candidate, startupView(handoff.definition)),
+      spawned: false,
+      reused: false,
+      resumed: true,
+      bridge: isObject(ack.bridge) ? {
+        pid: ack.bridge.pid,
+        ready: ack.bridge.ready === true,
+        ...(text(ack.bridge.reason, 128) ? { reason: ack.bridge.reason } : {}),
+      } : undefined,
+      ...handoffInstanceView(ownership),
+    }), { persist: false });
+  }
+
+  // Task launch, request/ack waits and commit happen outside the supervisor
+  // lease so other hosts never block behind a slow handoff.
+  async function executeHandoff(handoff, { adoptOnly }) {
+    const definition = handoff.definition;
+    if (handoff.kind === 'join') {
+      const deadline = Math.min(handoff.request.expiresAt, now() + handoffTimeoutMs);
+      await waitForHandoffAck(handoff.dir, handoff.request, deadline);
+      return 'reenter';
+    }
+    if (handoff.kind === 'adopt' || handoff.kind === 'recover') {
+      const requestFile = path.join(handoff.dir, `request-${handoff.request.requestId}.json`);
+      const deadline = Math.min(handoff.request.expiresAt, now() + handoffTimeoutMs);
+      const ack = await waitForHandoffAck(handoff.dir, handoff.request, deadline);
+      if (!ack) {
+        await fs.unlink(requestFile).catch(() => {});
+        return finish(status(
+          'native_menu_supervisor_handoff_timeout', 'retry',
+          'native_menu_supervisor_handoff_timeout',
+          { installation: installationView(definition) },
+        ));
+      }
+      const verification = await verifyWorkerAck(ack, handoff.request);
+      if (verification === 'check_failed') {
+        return finish(status(
+          'native_menu_supervisor_start_timeout', 'retry',
+          'native_menu_supervisor_process_check_failed',
+          { installation: installationView(definition) },
+        ));
+      }
+      if (verification !== 'alive' || ack.adopted !== true
+          || ack.daemonPid !== handoff.ownership.daemonPid) {
+        await fs.unlink(requestFile).catch(() => {});
+        return finish(status(
+          'native_menu_supervisor_ownership_unverified', 'resolve_conflict',
+          'native_menu_supervisor_ownership_unverified',
+          { installation: installationView(definition) },
+        ), { persist: false });
+      }
+      return withSupervisorLease(() => (handoff.kind === 'recover'
+        ? commitHandoffInstance(handoff, ack) : commitHandoffAdopt(handoff, ack)));
+    }
+
+    // spawn / attach. The reservation file was published under the lease; the
+    // task launch and ack wait run outside it, and commit re-checks the prior
+    // owner so uncommitted starts cannot clobber a newer record.
+    const abort = async reason => {
+      await abandonHandoffInstance(handoff.dir, handoff.taskName);
+      return finish(status('native_menu_supervisor_handoff_failed', 'retry', reason, {
+        installation: installationView(definition),
+      }));
+    };
+    const launch = {
+      name: handoff.taskName,
+      execute: workerRuntime,
+      argument: `"${handoffWorkerModule}" --handoff-worker "${handoff.dir}"`,
+    };
+    try {
+      let registered = false;
+      try {
+        await runner.createScheduledTask(launch);
+        registered = true;
+      } catch (error) {
+        const desktop = runnerOverrides.launchViaDesktop
+          ?? (runnerOverrides.createScheduledTask === undefined ? runner.launchViaDesktop : null);
+        if (!desktop || error?.code !== 'native_menu_supervisor_handoff_task_failed') throw error;
+        await desktop(launch);
+      }
+      if (registered) await runner.runScheduledTask({ name: handoff.taskName });
+    } catch (error) {
+      return abort(error?.code || 'native_menu_supervisor_handoff_task_failed');
+    }
+    const deadline = Math.min(handoff.request.expiresAt, now() + handoffTimeoutMs);
+    const ack = await waitForHandoffAck(handoff.dir, handoff.request, deadline);
+    if (!ack) return abort('native_menu_supervisor_handoff_timeout');
+    const verification = await verifyWorkerAck(ack, handoff.request);
+    if (verification === 'check_failed') {
+      await runner.deleteScheduledTask?.({ name: handoff.taskName }).catch(() => {});
+      return finish(status(
+        'native_menu_supervisor_start_timeout', 'retry',
+        'native_menu_supervisor_process_check_failed',
+        { installation: installationView(definition) },
+      ));
+    }
+    if (verification !== 'alive') return abort('native_menu_supervisor_handoff_timeout');
+    if (handoff.kind === 'spawn' && ack.daemonPid <= 0) {
+      return abort('native_menu_supervisor_handoff_timeout');
+    }
+    await runner.deleteScheduledTask?.({ name: handoff.taskName }).catch(() => {});
+    return withSupervisorLease(() => commitHandoffInstance(handoff, ack));
+  }
+
+  async function runEnsure({ adoptOnly = false, joins = 0 } = {}) {
     if (released) return status('native_menu_supervisor_released', 'none');
     if (platform !== 'win32') {
       return finish(status('native_menu_supervisor_unsupported', 'none', 'windows_required'), { persist: false });
@@ -1488,10 +2377,20 @@ export function createNativeMenuSupervisor({
       return finish(status('native_menu_supervisor_state_dir_invalid', 'repair_state', 'state_dir_invalid'), { persist: false });
     }
     await fs.mkdir(resolvedStateDir, { recursive: true, mode: 0o700 });
-    return withSupervisorLease(runEnsureExclusive);
+    const outcome = await withSupervisorLease(() => runEnsureExclusive({ adoptOnly, joins }));
+    if (!isObject(outcome) || outcome[HANDOFF_MARKER] !== true) return outcome;
+    if (joins >= MAX_HANDOFF_JOINS) {
+      return finish(status(
+        'native_menu_supervisor_handoff_timeout', 'retry',
+        'native_menu_supervisor_handoff_timeout',
+      ));
+    }
+    const result = await executeHandoff(outcome, { adoptOnly });
+    if (result === 'reenter') return runEnsure({ adoptOnly, joins: joins + 1 });
+    return result;
   }
 
-  async function runEnsureExclusive() {
+  async function runEnsureExclusive({ adoptOnly = false, joins = 0 } = {}) {
     if (released) return status('native_menu_supervisor_released', 'none');
     let definition;
     try {
@@ -1543,6 +2442,12 @@ export function createNativeMenuSupervisor({
         candidate.error.code,
         { installation: installationView(definition), endpoint: endpointView(candidate.endpoint) },
       ));
+    }
+
+    if (definition.bundled && handoffCapable) {
+      const outcome = await runBundledDispatch(definition, candidate, { adoptOnly, joins });
+      if (outcome) return outcome;
+      // A pre-handoff ownership record falls through to the legacy path below.
     }
 
     if (definition.bundled && candidate.kind === 'unready') {
@@ -1672,6 +2577,9 @@ export function createNativeMenuSupervisor({
     }
 
     if (candidate.kind !== 'ready' && candidate.kind !== 'unready') {
+      if (definition.bundled && handoffCapable) {
+        return spawnOrJoinHandoff(definition, { adoptOnly });
+      }
       const args = ['--start-background', '--state-dir', definition.stateDir];
       args.push('--port', '0');
       if (definition.logPath) args.push('--log-path', definition.logPath);
@@ -1912,10 +2820,64 @@ export function createNativeMenuSupervisor({
     }));
   }
 
+  // First step of an explicit stop: the instance is marked non-adoptable
+  // atomically under the lease and a stop request is published, before the
+  // caller releases the workspace directory and performs the authenticated
+  // daemon stop. Idempotent for a generation already stopping.
+  async function beginBundledStopInternal() {
+    if (!bundledDaemon) return { marked: false, reason: 'native_menu_unavailable' };
+    await fs.mkdir(resolvedStateDir, { recursive: true, mode: 0o700 });
+    return withSupervisorLease(async () => {
+      const definition = bundledDefinition ?? await bundledDaemon.prepare();
+      const ownershipRead = await readBundledOwnership();
+      if (ownershipRead.state === 'unreadable') {
+        throw fail('native_menu_supervisor_ownership_unverified');
+      }
+      if (ownershipRead.state !== 'present') {
+        const candidate = await inspectCandidate(definition);
+        if (candidate.kind === 'ready' || candidate.kind === 'unready') {
+          throw fail('native_menu_supervisor_ownership_unverified');
+        }
+        return { marked: true, alreadyAbsent: true };
+      }
+      const ownership = ownershipRead.ownership;
+      if (!handoffOwnershipIsV2(ownership)) {
+        // Pre-handoff records predate the adoption gate; the record is left
+        // untouched and the legacy checks in stopBundled apply unchanged.
+        return { marked: true, alreadyAbsent: false, legacy: true };
+      }
+      if (ownership.buildId !== definition.buildId) {
+        throw fail('native_menu_supervisor_ownership_unverified');
+      }
+      if (ownership.adoptable === false) {
+        return {
+          marked: true,
+          alreadyStopping: true,
+          generation: ownership.generation,
+          instanceId: ownership.instanceId,
+        };
+      }
+      if (ownership.ownerToken !== ownerToken) {
+        throw fail('native_menu_bundled_stop_owned_elsewhere');
+      }
+      const closed = await markOwnershipClosed(ownershipRead);
+        const dir = handoffInstanceDir(ownership.instanceId);
+        const requestId = await writeStopRequest(dir, closed);
+      return {
+        marked: true,
+        alreadyStopping: false,
+        generation: ownership.generation,
+        instanceId: ownership.instanceId,
+        stopRequestId: requestId,
+      };
+    });
+  }
+
   return {
-    ensureStarted() {
+    ensureStarted(options = {}) {
       if (inFlight) return inFlight;
-      inFlight = runEnsure()
+      const adoptOnly = options?.adoptOnly === true;
+      inFlight = runEnsure({ adoptOnly })
         .catch(error => {
           lastStatus = status(
             'native_menu_supervisor_failed',
@@ -1928,14 +2890,103 @@ export function createNativeMenuSupervisor({
       return inFlight;
     },
     status: publicStatus,
+    beginBundledStop: beginBundledStopInternal,
+
+    // Called by the handoff worker when every tracked host has exited and the
+    // expiry deadline passed. Closes the instance atomically under the
+    // supervisor lease; a newer committed owner cannot be expired.
+    async expireBundledInstance({
+      instanceId,
+      generation,
+      expectedHostPid,
+      expectedOwnerToken,
+      allowMissingOwner = false,
+    } = {}) {
+      if (!HANDOFF_ID.test(instanceId || '') || !HANDOFF_ID.test(generation || '')
+          || !OWNER_TOKEN.test(expectedOwnerToken || '')
+          || !Number.isSafeInteger(expectedHostPid) || expectedHostPid <= 0) {
+        return { expired: false, reason: 'invalid_request' };
+      }
+      return withSupervisorLease(async () => {
+        const ownershipRead = await readBundledOwnership();
+        if (ownershipRead.state === 'unreadable') {
+          return { expired: false, reason: 'unreadable' };
+        }
+        const ownership = ownershipRead.state === 'present' ? ownershipRead.ownership : null;
+        if (!ownership && allowMissingOwner === true) {
+          return { expired: true, alreadyAbsent: true };
+        }
+        if (!handoffOwnershipIsV2(ownership)
+            || ownership.instanceId !== instanceId
+            || ownership.generation !== generation
+            || ownership.ownerToken !== expectedOwnerToken
+            || ownership.hostPid !== expectedHostPid) {
+          return { expired: false, reason: 'owner_changed' };
+        }
+        if (ownership.adoptable === false) {
+          return { expired: true, alreadyClosed: true };
+        }
+        await markOwnershipClosed(ownershipRead);
+        return { expired: true };
+      });
+    },
+
+    // Second step of an explicit stop. Expects beginBundledStop to have run
+    // (it self-marks when needed), waits for the worker's controlled teardown
+    // and confirms cleanup before reporting stopped.
     async stopBundled() {
-      if (!bundledDaemon) return;
+      if (!bundledDaemon) return { stopped: false };
       await fs.mkdir(resolvedStateDir, { recursive: true, mode: 0o700 });
+      const mark = await beginBundledStopInternal();
+      if (mark?.marked !== true) throw fail('native_menu_bundled_stop_pending');
       return withSupervisorLease(async () => {
         const definition = bundledDefinition ?? await bundledDaemon.prepare();
         const ownershipRead = await readBundledOwnership();
         const candidate = await inspectCandidate(definition);
-        if (candidate.kind !== 'missing' && candidate.kind !== 'stale') {
+        if (mark.alreadyAbsent === true && ownershipRead.state === 'present') {
+          // Another instance appeared between the mark and this lease.
+          throw fail('native_menu_bundled_stop_pending');
+        }
+        if (handoffOwnershipIsV2(ownershipRead.ownership)) {
+          const ownership = ownershipRead.ownership;
+          if (ownership.adoptable !== false
+              || (mark.generation
+                && (ownership.generation !== mark.generation
+                  || ownership.instanceId !== mark.instanceId))) {
+            // The gate was never closed by us or the record changed between
+            // the mark and this lease.
+            throw fail('native_menu_bundled_stop_pending');
+          }
+          const dir = handoffInstanceDir(ownership.instanceId);
+          if (candidate.kind === 'ready' && candidate.endpoint.pid === ownership.daemonPid) {
+            try {
+              const result = await responseJSON(
+                fetchImpl,
+                requestTimeoutMs,
+                candidate.endpoint,
+                '/api/daemon/stop',
+                { method: 'POST', body: {} },
+              );
+              if (result?.operation?.state !== 'stopping') {
+                throw fail('native_menu_bundled_stop_pending');
+              }
+            } catch (error) {
+              if (error?.code === 'native_menu_bundled_stop_pending') throw error;
+            }
+          }
+          const daemon = await processStatus(ownership.daemonPid);
+          if (daemon.state === 'check_failed') {
+            throw fail('native_menu_supervisor_ownership_unverified');
+          }
+          if (daemon.state === 'alive') {
+            await waitForPidExit(ownership.daemonPid, definition);
+          }
+          const worker = await processStatus(ownership.workerPid);
+          if (worker.state === 'alive') {
+            await waitForPidExit(ownership.workerPid, null);
+          }
+          await abandonHandoffInstance(dir, handoffTaskName(ownership.instanceId));
+        } else if (candidate.kind !== 'missing' && candidate.kind !== 'stale') {
           if (ownershipRead.state !== 'present') {
             throw fail('native_menu_supervisor_ownership_unverified');
           }
@@ -1970,6 +3021,7 @@ export function createNativeMenuSupervisor({
         lastStatus = status('native_menu_supervisor_stopped', 'none');
         await persistSupervisorState(lastStatus, null)
           .catch(() => { throw fail('native_menu_bundled_stop_pending'); });
+        return { stopped: true };
       });
     },
     async prepareBundledNative() {

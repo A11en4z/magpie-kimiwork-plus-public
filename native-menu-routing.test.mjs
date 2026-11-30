@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { KimiAdapter } from './adapter.mjs';
+import { createNativeMenuBridge } from './native-menu-bridge.mjs';
 
 const GATEWAY = 'http://127.0.0.1:43119/v1';
 const GATEWAY_KEY = 'synthetic-magpie-gateway-key';
@@ -152,6 +153,49 @@ async function cleanup(f) {
   }
   fs.rmSync(f.directory, { recursive: true, force: true });
 }
+
+test('the stable native endpoint routes a waiting request once with the replacement host credential', async () => {
+  const f = fixture();
+  const first = f.adapter;
+  const key = 'a'.repeat(64);
+  const synthetic = gatewayFetch();
+  first.handoff = true;
+  first.fetchImpl = synthetic.fetchImpl;
+  fs.writeFileSync(path.join(first.stateDir, 'native-menu-key'), `${key}\n`, { mode: 0o600 });
+  const bridge = await createNativeMenuBridge({ stateDir: first.stateDir });
+  let next;
+  try {
+    const configuration = { enabled: true, apiKey: key, modelIds: [SELECTED] };
+    await own(first);
+    expect(await first.applyNativeMenu(configuration)).toMatchObject({ ready: true, endpoint: bridge.endpoint });
+    await first.stop();
+
+    const request = fetch(`${bridge.endpoint}/chat/completions`, {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: SELECTED, messages: [{ role: 'user', content: 'test' }] }),
+      signal: AbortSignal.timeout(5000),
+    });
+    next = new KimiAdapter({
+      stateDir: first.stateDir, kimiDir: first.kimiDir, handoff: true,
+      fetchImpl: synthetic.fetchImpl, rpcCall: first.rpcCall,
+    });
+    writeJSON(next.connectionFile, { enabled: true, model: PRIMARY,
+      gateway: { url: GATEWAY, key: 'replacement-gateway-key' } });
+    await own(next);
+    expect(await next.applyNativeMenu(configuration)).toMatchObject({ ready: true, endpoint: bridge.endpoint });
+    const result = await request;
+    expect(result.status).toBe(200);
+    expect((await result.json()).choices[0].message.content).toBe('ok');
+    const requests = synthetic.requests.filter(row => row.url === `${GATEWAY}/chat/completions`);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].headers.get('authorization')).toBe('Bearer replacement-gateway-key');
+    expect(requests[0].headers.get('user-agent')).toBe('kimi-desktop');
+  } finally {
+    await next?.stop();
+    await bridge.close();
+    await cleanup(f);
+  }
+});
 
 test('fixed mode is the constructor default and native activation cannot listen without ownership', async () => {
   const f = fixture();

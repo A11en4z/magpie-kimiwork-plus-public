@@ -7,6 +7,7 @@ import {
   createNativeMenuSupervisor,
   KWP_SERVICE_LABEL,
   MAGPIE_MANAGED_STARTUP_VALUE,
+  NATIVE_MENU_HANDOFF_DIR,
   NATIVE_MENU_SUPERVISOR_LOCK_FILE,
   NATIVE_MENU_SUPERVISOR_STATE_FILE,
 } from './native-menu-supervisor.mjs';
@@ -335,6 +336,220 @@ async function publishBundledDaemon(f, lifecycle, pid = 7100) {
   lifecycle.state.daemonAlive = true;
   f.endpointValue.pid = pid;
   await fs.writeFile(f.endpointFile, JSON.stringify(f.endpointValue));
+}
+
+// A scheduled-task worker simulation for the .14 handoff flow. The poller
+// plays the worker role: it answers request files, honors stop files and
+// kills only the pids it "owns".
+function handoffLifecycle(f, { hostAlive = true } = {}) {
+  const state = {
+    daemonPid: 0,
+    workerPid: 0,
+    watcherPid: 0,
+    hostAlive,
+    alive: new Set(),
+    spawns: 0,
+    adopts: 0,
+    stops: 0,
+    tasks: [],
+    deletedTasks: [],
+    calls: [],
+    nextPid: 7000,
+    acks: true,
+    adoptGranted: true,
+  };
+  const answered = new Set();
+  const answeredStops = new Set();
+  const readJSON = async file => {
+    try { return JSON.parse(await fs.readFile(file, 'utf8')); }
+    catch { return null; }
+  };
+  const ack = (dir, requestId, request, extra) => fs.writeFile(
+    path.join(dir, `ack-${requestId}.json`),
+    JSON.stringify({
+      schemaVersion: 1,
+      requestId,
+      instanceId: request.instanceId,
+      generation: request.generation,
+      ackedAt: Date.now(),
+      workerPid: state.workerPid,
+      workerStartTime: 1,
+      daemonPid: state.daemonPid,
+      daemonHandleHeld: state.alive.has(state.daemonPid),
+      watcherPid: state.watcherPid,
+      stopping: false,
+      ...extra,
+    }),
+  );
+  async function tick() {
+    const root = path.join(f.stateDir, NATIVE_MENU_HANDOFF_DIR);
+    for (const dirName of await fs.readdir(root).catch(() => [])) {
+      const dir = path.join(root, dirName);
+      for (const name of await fs.readdir(dir).catch(() => [])) {
+        const requestMatch = /^request-([a-f0-9]{32})\.json$/i.exec(name);
+        if (requestMatch && !answered.has(requestMatch[1])) {
+          answered.add(requestMatch[1]);
+          const request = await readJSON(path.join(dir, name));
+          if (!request || !state.acks) {
+            answered.delete(requestMatch[1]);
+            continue;
+          }
+          if (request.kind === 'adopt') {
+            state.adopts += 1;
+            await ack(dir, requestMatch[1], request, {
+              hostVerified: true,
+              adopted: state.adoptGranted
+                && state.alive.has(state.workerPid)
+                && request.daemonPid === state.daemonPid,
+            });
+          } else {
+            state.spawns += 1;
+            state.calls.push(request.kind);
+            state.daemonPid = request.daemonPid || state.nextPid++;
+            state.workerPid = state.nextPid++;
+            state.watcherPid = state.nextPid++;
+            state.alive.add(state.daemonPid);
+            state.alive.add(state.workerPid);
+            state.alive.add(state.watcherPid);
+            f.endpointValue.pid = state.daemonPid;
+            await fs.writeFile(f.endpointFile, JSON.stringify(f.endpointValue));
+            await ack(dir, requestMatch[1], request, {
+              hostVerified: true,
+              bridge: { pid: state.nextPid, ready: true },
+            });
+          }
+          continue;
+        }
+        const stopMatch = /^stop-([a-f0-9]{32})\.json$/i.exec(name);
+        if (stopMatch && !answeredStops.has(stopMatch[1])) {
+          answeredStops.add(stopMatch[1]);
+          const stop = await readJSON(path.join(dir, name));
+          if (!stop) {
+            answeredStops.delete(stopMatch[1]);
+            continue;
+          }
+          await fs.writeFile(path.join(dir, `ack-${stopMatch[1]}.json`), JSON.stringify({
+            schemaVersion: 1,
+            requestId: stopMatch[1],
+            instanceId: stop.instanceId,
+            generation: stop.generation,
+            ackedAt: Date.now(),
+            workerPid: state.workerPid,
+            workerStartTime: 1,
+            daemonPid: state.daemonPid,
+            daemonHandleHeld: false,
+            watcherPid: state.watcherPid,
+            stopping: true,
+            stopAccepted: true,
+          }));
+          state.alive.delete(state.daemonPid);
+          state.alive.delete(state.workerPid);
+          state.alive.delete(state.watcherPid);
+        }
+      }
+    }
+  }
+  const poller = setInterval(() => { tick().catch(() => {}); }, 2);
+  poller.unref?.();
+  const runner = {
+    async inspectInstallation() { return { verified: true }; },
+    async processPath(pid) {
+      if (pid === process.pid && state.hostAlive) return process.execPath;
+      if (state.alive.has(pid)) return f.binary;
+      return null;
+    },
+    async processStartTime(pid) {
+      if (pid === process.pid || state.alive.has(pid)) return 1;
+      return null;
+    },
+    async createScheduledTask({ name }) {
+      state.calls.push(['create-task', name]);
+      state.tasks.push(name);
+    },
+    async runScheduledTask({ name }) { state.calls.push(['run-task', name]); },
+    async deleteScheduledTask({ name }) {
+      state.calls.push(['delete-task', name]);
+      state.deletedTasks.push(name);
+      state.tasks = state.tasks.filter(task => task !== name);
+    },
+    async spawnBackground() {
+      state.calls.push('terminate');
+      state.alive.delete(state.daemonPid);
+      return { pid: 9999, code: 0, signal: null };
+    },
+  };
+  const fetch = async (url, options = {}) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/api/health') {
+      return jsonResponse(200, {
+        state: state.alive.has(state.daemonPid) ? 'running' : 'stopped',
+        isolated: true,
+        pid: state.daemonPid,
+        version: f.endpointValue.version,
+        buildId,
+      });
+    }
+    if (parsed.pathname === '/api/daemon/stop' && (options.method || 'GET') === 'POST') {
+      state.stops += 1;
+      state.alive.delete(state.daemonPid);
+      return jsonResponse(202, { operation: { state: 'stopping' } });
+    }
+    return jsonResponse(404, { error: { code: 'not_found' } });
+  };
+  const bundledDaemon = {
+    async prepare() {
+      return {
+        binary: f.binary,
+        root: f.installRoot,
+        stateDir: f.kwpStateDir,
+        buildId,
+        bundled: true,
+      };
+    },
+  };
+  const supervisor = overrides => f.supervisor({
+    bundledDaemon,
+    runner,
+    fetch,
+    handoffTimeoutMs: 60,
+    workerExitTimeoutMs: 200,
+    stopGraceMs: 50,
+    ...overrides,
+  });
+  return {
+    state,
+    runner,
+    fetch,
+    bundledDaemon,
+    supervisor,
+    stopWorkers: () => clearInterval(poller),
+  };
+}
+
+function v2OwnershipRecord({
+  token = '9'.repeat(64),
+  hostPid = 8101,
+  watcherPid = 8102,
+  daemonPid = 7100,
+  workerPid = 8103,
+  workerStartTime = 1,
+  instanceId = 'a1b2c3d4e5f6a7b8',
+  generation = 'b1c2d3e4f5a6b7c8',
+  adoptable = true,
+} = {}) {
+  return {
+    owned: true,
+    ownerToken: token,
+    hostPid,
+    watcherPid,
+    daemonPid,
+    buildId,
+    generation,
+    instanceId,
+    workerPid,
+    workerStartTime,
+    adoptable,
+  };
 }
 
 describe('createNativeMenuSupervisor', () => {
@@ -2042,5 +2257,366 @@ describe('createNativeMenuSupervisor', () => {
       await expect(fs.stat(path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_LOCK_FILE)))
         .rejects.toMatchObject({ code: 'ENOENT' });
     } finally { await f.cleanup(); }
+  });
+});
+
+describe('createNativeMenuSupervisor scheduled-task handoff', () => {
+  test('spawns a worker instance, commits only after its ack, then reuses it', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const supervisor = lifecycle.supervisor();
+      const started = await supervisor.ensureStarted();
+      expect(started).toMatchObject({
+        state: 'native_menu_supervisor_ready',
+        action: 'start',
+        spawned: true,
+        reused: false,
+        resumed: false,
+      });
+      expect(started.bridge).toMatchObject({ ready: true });
+      expect(lifecycle.state.spawns).toBe(1);
+      expect(lifecycle.state.deletedTasks).toHaveLength(1);
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const ownership = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      expect(ownership).toMatchObject({
+        owned: true,
+        workerPid: lifecycle.state.workerPid,
+        daemonPid: lifecycle.state.daemonPid,
+        adoptable: true,
+      });
+      expect(ownership.generation).toMatch(/^[a-f0-9]{16}$/);
+
+      const reused = await supervisor.ensureStarted();
+      expect(reused).toMatchObject({ action: 'reuse', reused: true, resumed: false });
+      expect(lifecycle.state.spawns).toBe(1);
+      expect(lifecycle.state.tasks).toHaveLength(0);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('a new supervisor generation adopts a live instance with resumed true', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const first = lifecycle.supervisor();
+      expect((await first.ensureStarted()).resumed).toBe(false);
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const firstOwnership = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+
+      const second = lifecycle.supervisor();
+      const adopted = await second.ensureStarted({ adoptOnly: true });
+      expect(adopted).toMatchObject({
+        state: 'native_menu_supervisor_ready',
+        action: 'adopt',
+        spawned: false,
+        reused: false,
+        resumed: true,
+      });
+      expect(lifecycle.state.adopts).toBe(1);
+      const secondOwnership = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      expect(secondOwnership.generation).toBe(firstOwnership.generation);
+      expect(secondOwnership.workerPid).toBe(firstOwnership.workerPid);
+      expect(secondOwnership.ownerToken).not.toBe(firstOwnership.ownerToken);
+
+      const again = await second.ensureStarted();
+      expect(again).toMatchObject({ action: 'reuse', resumed: false });
+      expect(lifecycle.state.spawns).toBe(1);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('adoptOnly reports an absent instance instead of starting one', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const supervisor = lifecycle.supervisor();
+      const result = await supervisor.ensureStarted({ adoptOnly: true });
+      expect(result).toMatchObject({
+        state: 'native_menu_supervisor_instance_absent',
+        action: 'none',
+      });
+      expect(lifecycle.state.spawns).toBe(0);
+      expect(lifecycle.state.tasks).toHaveLength(0);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('a stale adoption cannot overwrite a newer owner of the same instance', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    let releaseProbe;
+    let probeStarted;
+    const probing = new Promise(resolve => { probeStarted = resolve; });
+    const gate = new Promise(resolve => { releaseProbe = resolve; });
+    const originalProcessPath = lifecycle.runner.processPath;
+    let armed = false;
+    lifecycle.runner.processPath = async pid => {
+      if (armed && pid === lifecycle.state.workerPid && lifecycle.state.adopts > 0) {
+        armed = false;
+        probeStarted();
+        await gate;
+      }
+      return originalProcessPath(pid);
+    };
+    try {
+      await lifecycle.supervisor().ensureStarted();
+      const second = lifecycle.supervisor({ runner: lifecycle.runner });
+      armed = true;
+      const stale = second.ensureStarted({ adoptOnly: true });
+      await probing;
+      const third = lifecycle.supervisor();
+      expect((await third.ensureStarted({ adoptOnly: true })).state)
+        .toBe('native_menu_supervisor_ready');
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const committed = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      releaseProbe();
+      expect((await stale).state).toBe('native_menu_supervisor_ownership_unverified');
+      expect(JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership)
+        .toEqual(committed);
+    } finally {
+      releaseProbe();
+      lifecycle.stopWorkers();
+      await f.cleanup();
+    }
+  });
+
+  test('a second host can commit an acknowledged instance before the launcher finishes', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    let blockCommit = false;
+    let releaseCommit;
+    const gate = new Promise(resolve => { releaseCommit = resolve; });
+    const delayedFetch = async (...args) => {
+      if (blockCommit && new URL(args[0]).pathname === '/api/health') await gate;
+      return lifecycle.fetch(...args);
+    };
+    try {
+      const first = lifecycle.supervisor({ fetch: delayedFetch });
+      const starting = first.ensureStarted();
+      const deadline = Date.now() + 1000;
+      while (!lifecycle.state.spawns && Date.now() < deadline) await Bun.sleep(2);
+      expect(lifecycle.state.spawns).toBe(1);
+      blockCommit = true;
+      const second = lifecycle.supervisor();
+      expect(await second.ensureStarted()).toMatchObject({ state: 'native_menu_supervisor_ready' });
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const committed = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      releaseCommit();
+      expect((await starting).state).toBe('native_menu_supervisor_ready');
+      const final = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      expect(final.generation).toBe(committed.generation);
+      expect(final.workerPid).toBe(committed.workerPid);
+      expect(lifecycle.state.spawns).toBe(1);
+      expect(lifecycle.state.stops).toBe(0);
+    } finally {
+      releaseCommit();
+      lifecycle.stopWorkers();
+      await f.cleanup();
+    }
+  });
+
+  test('two hosts serialize cold starts into one worker spawn and one adoption', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const first = lifecycle.supervisor();
+      const second = lifecycle.supervisor();
+      const results = await Promise.all([first.ensureStarted(), second.ensureStarted()]);
+      expect(results.every(result => result.state === 'native_menu_supervisor_ready')).toBe(true);
+      expect(results.some(result => result.resumed === true)).toBe(true);
+      expect(lifecycle.state.spawns).toBe(1);
+      expect(lifecycle.state.stops).toBe(0);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('an expired spawn request abandons task, files and directory', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    lifecycle.state.acks = false;
+    try {
+      const supervisor = lifecycle.supervisor({ handoffTimeoutMs: 30 });
+      const result = await supervisor.ensureStarted();
+      expect(result).toMatchObject({
+        state: 'native_menu_supervisor_handoff_failed',
+        action: 'retry',
+        reason: 'native_menu_supervisor_handoff_timeout',
+      });
+      expect(lifecycle.state.deletedTasks).toHaveLength(1);
+      const handoffRoot = path.join(f.stateDir, NATIVE_MENU_HANDOFF_DIR);
+      const entries = await fs.readdir(handoffRoot).catch(() => []);
+      expect(entries).toHaveLength(0);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('beginBundledStop closes the gate atomically and stopBundled confirms cleanup', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const supervisor = lifecycle.supervisor();
+      await supervisor.ensureStarted();
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const before = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+
+      const marked = await supervisor.beginBundledStop();
+      expect(marked).toMatchObject({
+        marked: true,
+        alreadyStopping: false,
+        generation: before.generation,
+      });
+      const gated = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      expect(gated.adoptable).toBe(false);
+
+      const ensureDuringStop = await supervisor.ensureStarted();
+      expect(ensureDuringStop).toMatchObject({
+        state: 'native_menu_supervisor_stopping',
+        action: 'wait',
+      });
+      expect(lifecycle.state.spawns).toBe(1);
+
+      const stopped = await supervisor.stopBundled();
+      expect(stopped).toEqual({ stopped: true });
+      const cleared = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+      expect(cleared.bundledOwnership).toBeNull();
+      expect(cleared.lastStatus.state).toBe('native_menu_supervisor_stopped');
+      const handoffRoot = path.join(f.stateDir, NATIVE_MENU_HANDOFF_DIR);
+      const entries = await fs.readdir(handoffRoot).catch(() => []);
+      expect(entries).toHaveLength(0);
+      expect(lifecycle.state.alive.size).toBe(0);
+
+      const idempotent = await supervisor.beginBundledStop();
+      expect(idempotent.marked).toBe(true);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('a dead worker re-attaches to the same daemon without restarting it', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const first = lifecycle.supervisor();
+      await first.ensureStarted();
+      const daemonPid = lifecycle.state.daemonPid;
+      lifecycle.state.alive.delete(lifecycle.state.workerPid);
+
+      const second = lifecycle.supervisor();
+      const adopted = await second.ensureStarted();
+      expect(adopted).toMatchObject({
+        state: 'native_menu_supervisor_ready',
+        action: 'adopt',
+        spawned: false,
+        resumed: true,
+      });
+      expect(lifecycle.state.daemonPid).toBe(daemonPid);
+      expect(lifecycle.state.workerPid).not.toBe(0);
+      expect(lifecycle.state.stops).toBe(0);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('a closed gate blocks boot even when the endpoint file is missing', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const ownership = v2OwnershipRecord({ adoptable: false });
+      lifecycle.state.daemonPid = ownership.daemonPid;
+      lifecycle.state.workerPid = ownership.workerPid;
+      lifecycle.state.alive.add(ownership.workerPid);
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      await fs.mkdir(f.stateDir, { recursive: true });
+      await fs.writeFile(stateFile, JSON.stringify({
+        schemaVersion: 1,
+        bundledOwnership: ownership,
+        lastStatus: { state: 'native_menu_supervisor_ready', action: 'start' },
+      }));
+
+      const supervisor = lifecycle.supervisor();
+      const result = await supervisor.ensureStarted();
+      expect(result).toMatchObject({
+        state: 'native_menu_supervisor_stopping',
+        action: 'wait',
+      });
+      expect(lifecycle.state.spawns).toBe(0);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('beginBundledStop refuses to claim a foreign-owned live instance', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const first = lifecycle.supervisor();
+      await first.ensureStarted();
+      const second = lifecycle.supervisor();
+      await expect(second.beginBundledStop())
+        .rejects.toThrow('native_menu_bundled_stop_owned_elsewhere');
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const ownership = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+      expect(ownership.adoptable).toBe(true);
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('an uncommitted instance expires only through the explicit worker path', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      await fs.mkdir(f.stateDir, { recursive: true });
+      const worker = lifecycle.supervisor();
+      const input = {
+        instanceId: 'a1b2c3d4e5f6a7b8', generation: 'b1c2d3e4f5a6b7c8',
+        expectedHostPid: process.pid, expectedOwnerToken: 'f'.repeat(64),
+      };
+      expect(await worker.expireBundledInstance(input))
+        .toEqual({ expired: false, reason: 'owner_changed' });
+      expect(await worker.expireBundledInstance({ ...input, allowMissingOwner: true }))
+        .toEqual({ expired: true, alreadyAbsent: true });
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      await fs.writeFile(stateFile, JSON.stringify({
+        schemaVersion: 1, bundledOwnership: v2OwnershipRecord(),
+      }));
+      expect(await worker.expireBundledInstance({ ...input, allowMissingOwner: true }))
+        .toEqual({ expired: false, reason: 'owner_changed' });
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
+  });
+
+  test('expireBundledInstance closes an instance only for the expected owner', async () => {
+    const f = await fixture({ endpoint: false });
+    const lifecycle = handoffLifecycle(f);
+    try {
+      const first = lifecycle.supervisor();
+      await first.ensureStarted();
+      const stateFile = path.join(f.stateDir, NATIVE_MENU_SUPERVISOR_STATE_FILE);
+      const ownership = JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership;
+
+      const worker = createNativeMenuSupervisor({
+        stateDir: f.stateDir,
+        platform: 'win32',
+        env: {},
+        fetch: lifecycle.fetch,
+        runner: lifecycle.runner,
+        bundledDaemon: lifecycle.bundledDaemon,
+      });
+      const wrong = await worker.expireBundledInstance({
+        instanceId: ownership.instanceId,
+        generation: ownership.generation,
+        expectedHostPid: 4242,
+        expectedOwnerToken: 'f'.repeat(64),
+      });
+      expect(wrong).toEqual({ expired: false, reason: 'owner_changed' });
+      expect(JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership.adoptable)
+        .toBe(true);
+
+      const expired = await worker.expireBundledInstance({
+        instanceId: ownership.instanceId,
+        generation: ownership.generation,
+        expectedHostPid: ownership.hostPid,
+        expectedOwnerToken: ownership.ownerToken,
+      });
+      expect(expired).toEqual({ expired: true });
+      expect(JSON.parse(await fs.readFile(stateFile, 'utf8')).bundledOwnership.adoptable)
+        .toBe(false);
+
+      const again = await worker.expireBundledInstance({
+        instanceId: ownership.instanceId,
+        generation: ownership.generation,
+        expectedHostPid: ownership.hostPid,
+        expectedOwnerToken: ownership.ownerToken,
+      });
+      expect(again).toEqual({ expired: true, alreadyClosed: true });
+    } finally { lifecycle.stopWorkers(); await f.cleanup(); }
   });
 });

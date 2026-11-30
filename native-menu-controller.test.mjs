@@ -66,6 +66,74 @@ test('native menu follows the live Magpie catalog without a second model selecti
   }
 }, 20000);
 
+test('handoff adopts the running workspace before reading a transient Magpie connection', async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-menu-handoff-'));
+  const calls = [];
+  let enabled = false;
+  let visible = [];
+  let clock = 1000;
+  const controller = await createNativeMenuController({
+    stateDir, followVisible: true, handoff: true, reconcileIntervalMs: 20, now: () => clock,
+    supervisor: {
+      async ensureStarted(options) {
+        calls.push(options?.adoptOnly ? 'adopt' : 'start');
+        return { state: 'native_menu_supervisor_ready', resumed: true };
+      },
+      async retryBundledNativeSync() { calls.push('restart-kimi'); },
+      async beginBundledStop() { calls.push('mark-stop'); return { marked: true }; },
+      async stopBundled() { calls.push('stop'); return { stopped: true }; },
+    },
+    companion: {
+      async assertCanOwn() {},
+      async sync() {
+        calls.push('sync');
+        return { readiness: 'pending', sync: 'deferred_offline', syncReason: 'kimi_not_running' };
+      },
+      async release() { calls.push('release'); return { released: true }; },
+    },
+  });
+  const adapter = {
+    locked: true,
+    readNativeMenuConnection: () => { calls.push('connection'); return { enabled }; },
+    readNativeMenuCatalog: async () => ({ data: visible.map(id => ({ id, context_window: 64000 })) }),
+    async applyNativeMenu({ modelIds }) {
+      calls.push('bridge');
+      return { ready: true, endpoint: 'http://127.0.0.1:3457/v1', modelIds };
+    },
+    setNativeMenuMode() {},
+  };
+  try {
+    controller.attach(adapter);
+    await Bun.sleep(40);
+    expect(calls.slice(0, 2)).toEqual(['adopt', 'connection']);
+    expect(controller.prepareShutdown()).toBe(false);
+    expect(await fs.readdir(stateDir)).toEqual([]);
+    enabled = true;
+    await Bun.sleep(40);
+    expect(calls.every(call => call === 'adopt' || call === 'connection')).toBe(true);
+    visible = [model];
+    const deadline = Date.now() + 2000;
+    while (!calls.includes('sync') && Date.now() < deadline) await Bun.sleep(10);
+    expect(calls).toContain('sync');
+    expect(calls).not.toContain('release');
+    expect(calls).not.toContain('restart-kimi');
+    expect(controller.read().status.state).toBe('native_menu_sync_pending');
+
+    visible = [];
+    await Bun.sleep(40);
+    expect(calls).not.toContain('mark-stop');
+    clock += 20000;
+    const stopDeadline = Date.now() + 2000;
+    while (!calls.includes('stop') && Date.now() < stopDeadline) await Bun.sleep(10);
+    expect(calls.filter(call => ['mark-stop', 'release', 'stop'].includes(call)))
+      .toEqual(['mark-stop', 'release', 'stop']);
+    expect(controller.read().status.state).toBe('native_menu_catalog_empty');
+  } finally {
+    await controller.stop();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+}, 15000);
+
 async function fixture(run, { existing, secondaryModel = '', preflightError, contextWindow = 64000,
   startupError, legacyGuard } = {}) {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-native-menu-'));

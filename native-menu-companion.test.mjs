@@ -1610,6 +1610,33 @@ test('unchanged workspace and auth use no-op sync while a new companion refreshe
   }
 });
 
+test('handoff to the same daemon keeps the verified managed directory without writing it', async () => {
+  const f = await fixture({
+    autoSync: { state: 'synced', pending: false },
+    integration: { state: 'ready', imported: true, applied: true, adopted: true },
+  });
+  try {
+    const input = {
+      baseURL: 'http://127.0.0.1:3456/v1', apiKey: API_SECRET,
+      models: [model('openai/gpt-5')], managed: true,
+    };
+    await f.companion().sync(input);
+    const requestsBefore = f.daemon.requests.length;
+    const reusedEndpoint = { pid: 4100, url: f.daemon.url, buildId: f.daemon.buildId };
+    const resumed = await f.companion().sync(input, { reusedEndpoint });
+    assert.equal(resumed.changed, false);
+    assert.equal(resumed.posted, false);
+    assert.equal(resumed.credentialRefreshed, false);
+    assert.equal(resumed.takeover, 'managed');
+    assert.ok(f.daemon.requests.slice(requestsBefore).every(request => request.method === 'GET'));
+    const changed = await f.companion().sync({ ...input, apiKey: UPDATED_API_SECRET }, { reusedEndpoint });
+    assert.equal(changed.posted, true);
+    assert.equal(changed.credentialRefreshed, true);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('a new companion instance rotates a changed apiKey once and reports the credential change', async () => {
   const f = await fixture({
     autoSync: { state: 'synced', pending: false },

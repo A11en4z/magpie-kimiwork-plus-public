@@ -16,6 +16,9 @@ import { inspectRolePlugins, disableRolePluginsSync } from './role-plugin-state.
 import { validateModelOptions, applyReasoningOptions } from './model-options.mjs';
 import { countContextTokens } from './context-budget.mjs';
 import { processExists } from './proc.mjs';
+import {
+  BRIDGE_HOST_SERVICE, BRIDGE_VERIFY_PATH, nativeMenuBridgeProof, publishNativeMenuBridgeTarget,
+} from './native-menu-bridge.mjs';
 
 const PROVIDER = 'daimon-kimi-code';
 const TOOL_ORIGIN = 'https://agent-gw.kimi.com';
@@ -219,7 +222,7 @@ export function defaultKimiDirectory(home = os.homedir(), { platform = process.p
 export class KimiAdapter {
   constructor({ home = os.homedir(), stateDir, kimiDir, intervalMs = 1000, stabilityMs = 2000,
     rpcCall = rpc, fetchImpl = globalThis.fetch, setPrimaryModel = null, nativeMenuMode = false,
-    log = () => {} } = {}) {
+    handoff = false, log = () => {} } = {}) {
     this.stateDir = stateDir || path.join(home, '.config', 'magpie-kimi');
     this.kimiDir = kimiDir || defaultKimiDirectory(home);
     this.configFile = path.join(this.kimiDir, 'config.json');
@@ -242,7 +245,7 @@ export class KimiAdapter {
     this.nativeMenuState = { ready: false, code: this.nativeMenuMode
       ? 'native_menu_configuration_pending' : 'native_menu_disabled', modelIds: [] };
     this.nativeMenuURL = '';
-    Object.assign(this, { intervalMs, stabilityMs, rpcCall, fetchImpl, setPrimaryModel, log });
+    Object.assign(this, { intervalMs, stabilityMs, rpcCall, fetchImpl, setPrimaryModel, handoff, log });
     // Foreign native values are snapshotted around our own primary/menu RPC
     // only. Stable ticks never touch a value another writer changed.
     const controlCall = this.rpcCall;
@@ -534,6 +537,7 @@ export class KimiAdapter {
     this.nativeMenuMode = enabled;
     if (!enabled) {
       this.nativeMenuConfig = { enabled: false, apiKey: '', modelIds: [] };
+      if (this.handoff) this.nativeMenuURL = '';
       this.setNativeMenuState('native_menu_disabled');
     } else if (!this.nativeMenuConfig.enabled) {
       this.setNativeMenuState('native_menu_configuration_pending');
@@ -577,6 +581,7 @@ export class KimiAdapter {
     const modelIds = [...new Set(requested)];
     this.nativeMenuConfig = { enabled, apiKey, modelIds };
     this.nativeMenuMode = enabled;
+    if (this.handoff && (!enabled || !apiKey || !modelIds.length)) this.nativeMenuURL = '';
     if (!enabled) {
       this.setNativeMenuState('native_menu_disabled');
       return this.nativeMenuStatus();
@@ -648,13 +653,13 @@ export class KimiAdapter {
   }
 
   async listen() {
-    if (this.server) {
-      this.nativeMenuURL = this.bridgeURL || this.nativeMenuURL;
-      return;
-    }
+    if (this.server) return;
     if (this.listenPending) return this.listenPending;
     this.listenPending = (async () => {
-      const server = http.createServer((req, res) => { void this.forward(req, res); });
+      const server = http.createServer((req, res) => {
+        if (this.handoff && this.replyToBridgeChallenge(req, res)) return;
+        void this.forward(req, res);
+      });
       server.requestTimeout = 300000;
       server.headersTimeout = 15000;
       await new Promise((resolve, reject) => {
@@ -663,9 +668,30 @@ export class KimiAdapter {
       });
       this.server = server;
       this.bridgeURL = 'http://127.0.0.1:' + server.address().port + '/v1';
-      this.nativeMenuURL = this.bridgeURL;
+      if (!this.handoff) this.nativeMenuURL = this.bridgeURL;
     })().finally(() => { this.listenPending = null; });
     return this.listenPending;
+  }
+
+  replyToBridgeChallenge(req, res) {
+    const [pathname, query] = (req.url || '').split('?');
+    if (pathname !== BRIDGE_VERIFY_PATH) return false;
+    const nonce = new URLSearchParams(query).get('nonce');
+    const key = this.nativeMenuConfig.apiKey;
+    if (req.method !== 'GET' || req.headers.origin || !/^[a-f0-9]{32}$/.test(nonce || '') || !nativeKey(key)) {
+      res.writeHead(403, { 'Cache-Control': 'no-store' });
+      res.end();
+      return true;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({
+      service: BRIDGE_HOST_SERVICE,
+      nonce,
+      proof: nativeMenuBridgeProof(key, 'verify', nonce),
+      ready: this.nativeMenuMode && this.nativeMenuState.ready && this.locked && this.ownLock(),
+      pid: process.pid,
+    }));
+    return true;
   }
 
   async forwardNativeMenu(req, res) {
@@ -1783,6 +1809,18 @@ export class KimiAdapter {
       unavailable('native_menu_listener_unavailable');
       return;
     }
+    if (this.handoff && (!this.nativeMenuURL || Date.now() >= this.bridgeCheckAt)) {
+      try {
+        this.nativeMenuURL = await publishNativeMenuBridgeTarget(this.stateDir, {
+          endpoint: this.bridgeURL, apiKey: this.nativeMenuConfig.apiKey, pid: process.pid,
+        });
+        this.bridgeCheckAt = Date.now() + 30000;
+      } catch (error) {
+        this.nativeMenuURL = '';
+        unavailable(error?.code?.startsWith('native_menu_bridge_') ? error.code : 'native_menu_bridge_unavailable');
+        return;
+      }
+    }
     this.report('native_menu_ready', { models: readiness.modelIds.length,
       signedRoles: readiness.roleBindingsReady === true });
   }
@@ -2013,8 +2051,6 @@ export class KimiAdapter {
 
   restoreFileOnExit() {
     try {
-      // The Windows watcher stops the bundled daemon as soon as this shared
-      // host exits. Record any workspace cleanup debt before that happens.
       this.nativeMenuController?.prepareShutdown?.();
     } catch { /* The best-effort native exit restore follows below. */ }
     if (!this.locked) return;

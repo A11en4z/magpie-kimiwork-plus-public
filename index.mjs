@@ -51,7 +51,8 @@ export default async function KimiDesktop(input, options = {}) {
     } catch { /* No configuration, credentials or raw RPC errors in logs. */ }
   };
   if (!globalThis[instance]) {
-    const adapter = new KimiAdapter({ log });
+    const handoff = process.platform === 'win32' && process.arch === 'x64';
+    const adapter = new KimiAdapter({ log, handoff });
     const bundledDaemon = process.platform === 'win32'
       ? createBundledNativeMenuDaemon({ stateDir: adapter.stateDir }) : null;
     adapter.nativeMenuController = await createNativeMenuController({
@@ -60,6 +61,7 @@ export default async function KimiDesktop(input, options = {}) {
       supervisor: bundledDaemon && createNativeMenuSupervisor({ stateDir: adapter.stateDir, bundledDaemon }),
       legacyGuard: bundledDaemon && createNativeMenuLegacyGuard(),
       followVisible: Boolean(bundledDaemon),
+      handoff,
     });
     adapter.setNativeMenuMode(adapter.nativeMenuController.initialNativeMode);
     await adapter.start();

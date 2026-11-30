@@ -52,7 +52,7 @@ async function collectManifestArtifacts() {
 }
 
 test('package entry files and page service match the manifest', async () => {
-  assert.equal(manifest.version, '0.1.8-native-menu.13');
+  assert.equal(manifest.version, '0.1.8-native-menu.14');
 
   const files = {
     main: packageFile(manifest.main),
@@ -93,10 +93,12 @@ test('package artifact inventory contains only the expected files', async () => 
     'library.mjs',
     'model-options.mjs',
     'model-pool-config.mjs',
+    'native-menu-bridge.mjs',
     'native-menu-bundled.mjs',
     'native-menu-catalog.mjs',
     'native-menu-companion.mjs',
     'native-menu-controller.mjs',
+    'native-menu-handoff.mjs',
     'native-menu-legacy.mjs',
     'native-menu-supervisor.mjs',
     'package.json',
@@ -117,7 +119,7 @@ test('package artifact inventory contains only the expected files', async () => 
   ].sort();
 
   assert.deepEqual(await collectManifestArtifacts(), expected);
-  assert.equal(expected.filter(file => /\.(?:mjs|js)$/.test(file)).length, 24);
+  assert.equal(expected.filter(file => /\.(?:mjs|js)$/.test(file)).length, 26);
 });
 
 test('every static relative import from the runtime entry is included in the package files', async () => {

@@ -14,6 +14,7 @@ const API_KEY_FILE = 'native-menu-key';
 const PREPARATION_STATE_FILE = 'native-menu-preparation.json';
 const ROUTE_REPAIR_STATE_FILE = 'native-menu-route-repair.json';
 const RECONCILE_INTERVAL_MS = 5000;
+const CONNECTION_CONFIRM_MS = 20000;
 const NATIVE_SYNC_RETRY_MS = 60000;
 const FIXED = { mode: 'fixed', modelIds: [] };
 const VISIBLE = { mode: 'native', modelIds: [] };
@@ -196,7 +197,8 @@ async function loadOrCreateApiKey(stateDir) {
 }
 
 export async function createNativeMenuController({
-  stateDir, companion, supervisor, legacyGuard, followVisible = false,
+  stateDir, companion, supervisor, legacyGuard, followVisible = false, handoff = false,
+  now = Date.now, reconcileIntervalMs = RECONCILE_INTERVAL_MS,
 }) {
   const file = path.join(stateDir, CONFIG_FILE);
   const preparationFile = path.join(stateDir, PREPARATION_STATE_FILE);
@@ -226,6 +228,11 @@ export async function createNativeMenuController({
   let adapter;
   let closed = false;
   let workspaceReleased = initial === VISIBLE;
+  let resumePendingUntil = 0;
+  let reusedEndpoint;
+  let runtimeClaimed = false;
+  let unavailableConnection;
+  let connectionReleasePending = '';
   let legacyStartupRemoved = false;
   let preparationRetryRequested = false;
   let routeRepairRetryRequested = false;
@@ -308,14 +315,21 @@ export async function createNativeMenuController({
     return companion.assertCanOwn();
   }
 
-  async function ensureRuntime() {
+  async function ensureRuntime(adoptOnly = false) {
     if (!companion) throw fail('native_menu_unavailable');
-    if (supervisor) {
-      const result = await supervisor.ensureStarted();
-      if (result?.state !== 'native_menu_supervisor_ready') {
-        throw fail(safeCode(result?.reason, 'native_menu_companion_start_failed'));
-      }
+    if (!supervisor) return;
+    if (handoff && !adoptOnly) await apiKey();
+    const result = await supervisor.ensureStarted(adoptOnly ? { adoptOnly: true } : undefined);
+    if (result?.state !== 'native_menu_supervisor_ready') {
+      if (adoptOnly) return;
+      throw fail(safeCode(result?.reason, 'native_menu_companion_start_failed'));
     }
+    if (!runtimeClaimed && result.resumed === true) {
+      resumePendingUntil = now() + CONNECTION_CONFIRM_MS;
+      reusedEndpoint = result.endpoint;
+      workspaceReleased = false;
+    }
+    runtimeClaimed = true;
   }
 
   async function clearLegacyStartup() {
@@ -366,9 +380,10 @@ export async function createNativeMenuController({
     return { models, availableModelIds, missingModelIds };
   }
 
-  function closeNativeBridge() {
+  async function closeNativeBridge() {
     try {
-      adapter.setNativeMenuMode(false);
+      if (handoff) await adapter.applyNativeMenu({ enabled: true, modelIds: [] });
+      else adapter.setNativeMenuMode(false);
       return true;
     } catch {
       return false;
@@ -384,21 +399,57 @@ export async function createNativeMenuController({
     };
   }
 
+  async function releaseWorkspace() {
+    if (handoff && supervisor?.beginBundledStop) {
+      const result = await supervisor.beginBundledStop();
+      if (!result?.marked) throw fail('native_menu_release_pending');
+    }
+    return companion.release();
+  }
+
+  async function stopRuntime() {
+    await supervisor?.stopBundled?.();
+    runtimeClaimed = false;
+    resumePendingUntil = 0;
+    reusedEndpoint = undefined;
+  }
+
   async function releaseForFixed() {
     if (!companion) throw fail('native_menu_unavailable');
     if (legacyGuard) {
       await legacyGuard.prepare({ cleanupOnly: true });
-      await ensureRuntime();
+      if (!handoff || !runtimeClaimed) await ensureRuntime();
     }
-    const result = await companion.release();
+    const result = await releaseWorkspace();
     if (!result.released) return report('native_menu_release_pending', syncDetails(result));
     await clearLegacyStartup();
-    await supervisor?.stopBundled?.();
+    await stopRuntime();
     const next = { mode: 'fixed', modelIds: preference.modelIds };
     await savePreference(file, next);
     preference = next;
+    workspaceReleased = true;
+    connectionReleasePending = '';
     adapter.setNativeMenuMode(false);
     return report('disabled');
+  }
+
+  async function releaseInactiveConnection(code) {
+    if (followVisible) await adapter.applyNativeMenu({ enabled: true, modelIds: [] });
+    if (companion && !workspaceReleased) {
+      if (legacyGuard && (!handoff || !runtimeClaimed)) await ensureRuntime();
+      const result = await releaseWorkspace();
+      if (!result.released) return report('native_menu_release_pending', syncDetails(result));
+      await stopRuntime();
+      if (preference.shutdownReleasePending) {
+        const next = { ...preference };
+        delete next.shutdownReleasePending;
+        await savePreference(file, next);
+        preference = next;
+      }
+      workspaceReleased = true;
+    }
+    connectionReleasePending = '';
+    return report(code);
   }
 
   async function reconcile(recoveryPreference, {
@@ -410,26 +461,23 @@ export async function createNativeMenuController({
     let selectionValidated = false;
     try {
       if (preference.releasePending) return await releaseForFixed();
+      if (connectionReleasePending) return await releaseInactiveConnection(connectionReleasePending);
+      if (handoff && !runtimeClaimed) await ensureRuntime(true);
       const settings = adapter.readNativeMenuConnection();
       const selection = settings.enabled
         ? await compileSelection(settings, desired.modelIds, { allowMissing }) : null;
       if (!selection || (followVisible && selection.availableModelIds.length === 0)) {
-        if (followVisible) await adapter.applyNativeMenu({ enabled: true, modelIds: [] });
-        if (companion && !workspaceReleased) {
-          if (legacyGuard) await ensureRuntime();
-          const result = await companion.release();
-          if (!result.released) return report('native_menu_release_pending', syncDetails(result));
-          await supervisor?.stopBundled?.();
-          if (preference.shutdownReleasePending) {
-            const next = { ...preference };
-            delete next.shutdownReleasePending;
-            await savePreference(file, next);
-            preference = next;
+        const code = selection ? 'native_menu_catalog_empty' : 'native_menu_not_connected';
+        if (handoff && !workspaceReleased) {
+          if (unavailableConnection?.code !== code) unavailableConnection = { code, since: now() };
+          if (now() - unavailableConnection.since < CONNECTION_CONFIRM_MS) {
+            return report('native_menu_sync_pending');
           }
-          workspaceReleased = true;
         }
-        return report(selection ? 'native_menu_catalog_empty' : 'native_menu_not_connected');
+        if (handoff) connectionReleasePending = code;
+        return await releaseInactiveConnection(code);
       }
+      unavailableConnection = undefined;
       selectionValidated = true;
       if (!selection.availableModelIds.length) {
         return report('native_menu_model_missing', {
@@ -452,8 +500,9 @@ export async function createNativeMenuController({
       });
       const missingDetails = selection.missingModelIds.length
         ? { missingModelIds: [...selection.missingModelIds] } : {};
+      if (handoff && !bridge?.ready) return report(safeCode(bridge?.code, 'native_menu_bridge_unavailable'));
       if (!sameOrderedModelIds(bridge?.modelIds, selection.availableModelIds)) {
-        const closed = closeNativeBridge();
+        const closed = await closeNativeBridge();
         return report('native_menu_model_missing', {
           ...missingDetails,
           bridgeModelMismatch: true,
@@ -482,7 +531,7 @@ export async function createNativeMenuController({
           await savePreference(file, next);
           preference = next;
         } catch (error) {
-          closeNativeBridge();
+          await closeNativeBridge();
           throw error;
         }
       } else {
@@ -491,13 +540,18 @@ export async function createNativeMenuController({
           apiKey: await apiKey(),
           models: selection.models,
           managed: desired.managed === true,
-        });
+        }, { reusedEndpoint });
+        reusedEndpoint = undefined;
       }
       const details = syncDetails(result);
       const pendingState = selection.missingModelIds.length
         ? 'native_menu_model_missing' : 'native_menu_sync_pending';
       const failedState = selection.missingModelIds.length
         ? 'native_menu_model_missing' : 'native_menu_sync_failed';
+      if (details.readiness === 'ready') resumePendingUntil = 0;
+      if (now() < resumePendingUntil && !routeRepairRetryRequested && !preparationRetryRequested) {
+        return report(pendingState, { ...details, ...missingDetails });
+      }
       if (result.readiness === 'blocked'
           && result.syncReason === NATIVE_ROUTE_IDENTITY_REASON
           && supervisor?.repairBundledNativeRouteIdentity) {
@@ -659,7 +713,7 @@ export async function createNativeMenuController({
     initialNativeMode: invalid || initial.mode === 'native',
     read,
     prepareShutdown() {
-      if (!adapter?.locked || preference.mode !== 'native' || preference.releasePending
+      if (handoff || !adapter?.locked || preference.mode !== 'native' || preference.releasePending
           || preference.shutdownReleasePending || (followVisible && workspaceReleased)) return false;
       const next = { ...preference, shutdownReleasePending: true };
       savePreferenceSync(file, next);
@@ -679,7 +733,7 @@ export async function createNativeMenuController({
       };
       let pendingTick;
       tick();
-      timer = setInterval(tick, RECONCILE_INTERVAL_MS);
+      timer = setInterval(tick, reconcileIntervalMs);
       timer.unref?.();
     },
     save(patch) {
@@ -756,11 +810,12 @@ export async function createNativeMenuController({
       closed = true;
       clearInterval(timer);
       await pending?.catch(() => {});
-      if (preference.mode !== 'native' || preference.releasePending || !companion) return;
-      const result = await companion.release().catch(() => null);
+      if (preference.mode !== 'native' || preference.releasePending || !companion
+          || (handoff && workspaceReleased)) return;
+      const result = await releaseWorkspace().catch(() => null);
       let stopped = result?.released === true;
       if (stopped) {
-        try { await supervisor?.stopBundled?.(); }
+        try { await stopRuntime(); }
         catch { stopped = false; }
       }
       if (stopped) {
