@@ -17,6 +17,7 @@ const LOCK_SCHEMA_VERSION = 1;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 3000;
+const POWERSHELL_TIMEOUT_MS = 20000;
 const DEFAULT_START_TIMEOUT_MS = 15000;
 const DEFAULT_OPERATION_TIMEOUT_MS = 30000;
 const ROUTE_IDENTITY_REPAIR_TIMEOUT_MS = 180000;
@@ -983,7 +984,7 @@ function defaultRunner({ launchTimeoutMs }) {
       try {
         const { stdout } = await execFileAsync('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
-        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+        ], { windowsHide: true, timeout: POWERSHELL_TIMEOUT_MS, maxBuffer: 64 * 1024 });
         return text(stdout.trim(), 32768) || null;
       } catch { throw fail('native_menu_supervisor_process_unavailable'); }
     },
@@ -1005,14 +1006,38 @@ function defaultRunner({ launchTimeoutMs }) {
         });
       });
     },
-    async createScheduledTask({ name, execute, argument }) {
+    async createScheduledTask({ name, execute, argument, launcherDir }) {
       // On-demand task without triggers, interactive session, limited token:
       // the worker runs as the current user at lowest privilege and stays out
-      // of the Magpie Job Object.
+      // of the Magpie Job Object. Windows Terminal hosts the console on recent
+      // installs and shows a window for a console app the task starts directly,
+      // so the task runs a wscript launcher that starts the worker hidden. The
+      // task's own job still owns the worker and the console is closed with it.
+      let actionExecute = execute;
+      let actionArgument = argument;
+      if (launcherDir) {
+        const launcher = path.join(launcherDir, 'launch-worker.vbs');
+        const command = `"${execute}" ${argument}`.replaceAll('"', '""');
+        const contents = [
+          'Set shell = CreateObject("WScript.Shell")',
+          `shell.Run "${command}", 0, True`,
+          '',
+        ].join('\r\n');
+        try {
+          await fs.mkdir(launcherDir, { recursive: true, mode: 0o700 });
+          // wscript reads a .vbs in the ANSI code page unless the file carries a
+          // Unicode BOM, and the plugin path may hold non-ASCII characters.
+          await fs.writeFile(launcher, Buffer.from(`\uFEFF${contents}`, 'utf16le'), { mode: 0o600 });
+        } catch {
+          throw fail('native_menu_supervisor_handoff_task_failed');
+        }
+        actionExecute = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
+        actionArgument = `//nologo //B "${launcher}"`;
+      }
       const script = [
         "$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()",
         "if ($identity.User.Value.EndsWith('-500')) { throw 'Built-in Administrator cannot run a limited task.' }",
-        `$action = New-ScheduledTaskAction -Execute ${quoted(execute)} -Argument ${quoted(argument)}`,
+        `$action = New-ScheduledTaskAction -Execute ${quoted(actionExecute)} -Argument ${quoted(actionArgument)}`,
         '$principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited',
         `$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`,
         `Register-ScheduledTask -TaskName ${quoted(name)} -Action $action -Principal $principal -Settings $settings -Force | Out-Null`,
@@ -1039,7 +1064,7 @@ function defaultRunner({ launchTimeoutMs }) {
     },
     async runScheduledTask({ name }) {
       try {
-        await runWindowsCommand(`Start-ScheduledTask -TaskName ${quoted(name)}`, DEFAULT_REQUEST_TIMEOUT_MS);
+        await runWindowsCommand(`Start-ScheduledTask -TaskName ${quoted(name)}`, POWERSHELL_TIMEOUT_MS);
       } catch {
         throw fail('native_menu_supervisor_handoff_task_failed');
       }
@@ -1052,7 +1077,7 @@ function defaultRunner({ launchTimeoutMs }) {
             `Unregister-ScheduledTask -TaskName '${name.replaceAll("'", "''")}' -Confirm:$false -ErrorAction SilentlyContinue`,
             'utf16le',
           ).toString('base64'),
-        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+        ], { windowsHide: true, timeout: POWERSHELL_TIMEOUT_MS, maxBuffer: 64 * 1024 });
       } catch { /* The task may already be gone. */ }
     },
     async stopScheduledTask({ name }) {
@@ -1063,7 +1088,7 @@ function defaultRunner({ launchTimeoutMs }) {
             `Stop-ScheduledTask -TaskName '${name.replaceAll("'", "''")}' -ErrorAction SilentlyContinue`,
             'utf16le',
           ).toString('base64'),
-        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+        ], { windowsHide: true, timeout: POWERSHELL_TIMEOUT_MS, maxBuffer: 64 * 1024 });
       } catch { /* Best effort while aborting a pending instance. */ }
     },
     async processStartTime(pid) {
@@ -1071,7 +1096,7 @@ function defaultRunner({ launchTimeoutMs }) {
       try {
         const { stdout } = await execFileAsync('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
-        ], { windowsHide: true, timeout: DEFAULT_REQUEST_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+        ], { windowsHide: true, timeout: POWERSHELL_TIMEOUT_MS, maxBuffer: 64 * 1024 });
         const parsed = Date.parse(String(stdout).trim());
         return Number.isFinite(parsed) ? parsed : null;
       } catch { return null; }
@@ -2331,6 +2356,7 @@ export function createNativeMenuSupervisor({
       name: handoff.taskName,
       execute: workerRuntime,
       argument: `"${handoffWorkerModule}" --handoff-worker "${handoff.dir}"`,
+      launcherDir: handoff.dir,
     };
     try {
       let registered = false;
