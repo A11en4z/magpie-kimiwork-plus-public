@@ -52,7 +52,7 @@ async function collectManifestArtifacts() {
 }
 
 test('package entry files and page service match the manifest', async () => {
-  assert.equal(manifest.version, '0.1.8-native-menu.16');
+  assert.equal(manifest.version, '0.1.8-native-menu.17');
 
   const files = {
     main: packageFile(manifest.main),

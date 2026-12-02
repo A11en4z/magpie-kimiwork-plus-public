@@ -876,9 +876,13 @@ function assessOwnership(snapshot, ownership) {
     const exactConnection = connection
       && fingerprint(comparableConnection(connection))
         === ownership.manifest.connectionFingerprint;
+    // The daemon refreshes capability metadata for the same upstream models.
+    // Ownership follows the id set (derived from upstream model and protocol)
+    // and the connection identity; a third party still cannot add a different
+    // model or take over the reserved connection.
     const exactModels = ownedModels.size === expectedModels.size
-      && [...expectedModels].every(([id, digest]) =>
-        fingerprint(comparableModel(ownedModels.get(id))) === digest);
+      && snapshot.models.filter(row =>
+        row.connectionId === NATIVE_MENU_CONNECTION_ID).length === expectedModels.size;
     const extraManagedReference = snapshot.models.some(row =>
       row.connectionId === NATIVE_MENU_CONNECTION_ID && !expectedModels.has(row.id));
     if (!exactConnection || !exactModels || extraManagedReference) {
@@ -1183,17 +1187,21 @@ function verifyOwnedSnapshot(snapshot, desiredConnection, desiredModels) {
       || !sameValue(comparableConnection(connection), comparableConnection(desiredConnection))) {
     throw companionError('native_menu_write_not_verified');
   }
-  const actualModels = snapshot.models
-    .filter(row => row.connectionId === NATIVE_MENU_CONNECTION_ID)
-    .map(comparableModel)
-    .sort((left, right) => left.id.localeCompare(right.id));
-  const expectedModels = desiredModels
-    .map(comparableModel)
-    .sort((left, right) => left.id.localeCompare(right.id));
-  if (!sameValue(actualModels, expectedModels)) {
+  const actualRows = snapshot.models.filter(row =>
+    row.connectionId === NATIVE_MENU_CONNECTION_ID);
+  const expectedIDs = new Set(desiredModels.map(model => textOf(model.id)));
+  // The daemon may store refreshed capability metadata for the same upstream
+  // model. The id (which derives from upstream model and protocol) proves the
+  // write landed; the manifest is then built from the rows it actually stored.
+  if (actualRows.length !== expectedIDs.size
+      || actualRows.some(row => !expectedIDs.has(textOf(row.id)))) {
     throw companionError('native_menu_write_not_verified');
   }
-  return { connection, models: actualModels };
+  return {
+    connection,
+    models: actualRows.map(comparableModel)
+      .sort((left, right) => left.id.localeCompare(right.id)),
+  };
 }
 
 function validateRemoteForeignRows(snapshot) {
@@ -1277,10 +1285,12 @@ async function assertSafeAdoption(snapshot, desired, ownership, { allowCreateWit
   }
   const referenced = snapshot.models.filter(row =>
     row.connectionId === NATIVE_MENU_CONNECTION_ID);
-  if (!sameValue(
-    referenced.map(comparableModel).sort((left, right) => left.id.localeCompare(right.id)),
-    desired.models.map(comparableModel).sort((left, right) => left.id.localeCompare(right.id)),
-  )) {
+  // A menu model id derives from its upstream model and protocol. Adopt on
+  // the id set and connection identity; capability metadata may already have
+  // been refreshed by the daemon.
+  const ownedIDs = referenced.map(row => textOf(row.id)).sort();
+  const wantedIDs = desired.models.map(row => textOf(row.id)).sort();
+  if (!sameValue(ownedIDs, wantedIDs)) {
     throw companionError('native_menu_ownership_conflict');
   }
   return { kind: 'adopt' };
@@ -1289,9 +1299,10 @@ async function assertSafeAdoption(snapshot, desired, ownership, { allowCreateWit
 // The daemon may refresh capability metadata (context size, reasoning efforts,
 // output limit) for the same upstream model after a catalog change. Those rows
 // still belong to this plugin: a menu model id derives from its upstream model
-// and protocol. Settling an interrupted write therefore follows the id set and
-// re-manifests from what the daemon actually stored. A present ownership keeps
-// the stricter whole-row check, so a third-party edit stays read-only.
+// and protocol. Ownership therefore follows the id set and the connection
+// identity, and the manifest is rebuilt from the rows the daemon actually
+// stored. A different model id or another owner of the reserved connection is
+// still a conflict.
 function sameOwnedModelIds(snapshot, manifest) {
   if (!manifest) return false;
   const connection = snapshot.connections.find(row => row.id === NATIVE_MENU_CONNECTION_ID);
@@ -1308,22 +1319,9 @@ function sameOwnedModelIds(snapshot, manifest) {
 
 function assertManifestMatches(snapshot, ownership) {
   if (ownership.state !== 'present') return;
-  const connection = snapshot.connections.find(row => row.id === NATIVE_MENU_CONNECTION_ID);
-  if (!connection
-      || fingerprint(comparableConnection(connection))
-        !== ownership.manifest.connectionFingerprint) {
+  if (!sameOwnedModelIds(snapshot, ownership.manifest)) {
     throw companionError('native_menu_ownership_conflict');
   }
-  const expected = manifestModels(ownership.manifest);
-  for (const [id, digest] of expected) {
-    const model = snapshot.models.find(row => row.id === id);
-    if (!model || fingerprint(comparableModel(model)) !== digest) {
-      throw companionError('native_menu_ownership_conflict');
-    }
-  }
-  const extra = snapshot.models.some(row =>
-    row.connectionId === NATIVE_MENU_CONNECTION_ID && !expected.has(row.id));
-  if (extra) throw companionError('native_menu_ownership_conflict');
 }
 
 function manifestMatchesSnapshot(snapshot, manifest) {
@@ -2034,7 +2032,7 @@ export function createNativeMenuCompanion({
           || pendingSyncAuthorized,
       });
       const desiredManifest = manifestForDesired(desired, snapshot.revision, now());
-      const configurationUnchanged = manifestMatchesSnapshot(snapshot, desiredManifest);
+      const configurationUnchanged = sameOwnedModelIds(snapshot, desiredManifest);
       const sameDaemon = reusedEndpoint?.pid === inspected.endpoint.pid
         && reusedEndpoint.url === inspected.endpoint.url
         && reusedEndpoint.buildId === inspected.endpoint.buildId;
@@ -2054,10 +2052,12 @@ export function createNativeMenuCompanion({
         // A daemon that restarted keeps the rows but loses the evidence that
         // it synced them. Re-post the same workspace so the native menu is
         // verified again instead of a no-op leaving it "write not verified".
-        const manifest = adoption.kind === 'adopt' || ownership.state !== 'present'
+        const staleManifest = ownership.state === 'present'
+          && !manifestMatchesSnapshot(snapshot, ownership.manifest);
+        const manifest = adoption.kind === 'adopt' || ownership.state !== 'present' || staleManifest
           ? manifestForSnapshot(snapshot, desiredManifest, now())
           : ownership.manifest;
-        if (adoption.kind === 'adopt' || ownership.state !== 'present') {
+        if (manifest !== ownership.manifest) {
           ownership = await persistOwnership(ownership, {
             manifest,
             pending: null,

@@ -1389,7 +1389,7 @@ test('lost ownership migration fails closed when the managed model set differs',
   }
 });
 
-test('reserved-id collisions and post-ownership edits stay read-only', async () => {
+test('reserved-id collisions stay conflicts while catalog metadata edits are tolerated', async () => {
   const collision = await fixture({
     config: {
       connections: [{
@@ -1424,21 +1424,22 @@ test('reserved-id collisions and post-ownership edits stay read-only', async () 
     });
     await owned.daemon.mutate(config => {
       const row = config.models.find(entry => entry.connectionId === NATIVE_MENU_CONNECTION_ID);
-      row.name = 'Externally edited';
+      // The daemon owns capability/display metadata over time; the id still
+      // names the same upstream model, so ownership remains verified.
+      row.name = 'Refreshed by the catalog';
+      row.maxOutputTokens = 999999;
     });
     const beforePosts = owned.daemon.workspacePosts;
     assert.equal(
       (await ownedClient.readStatus()).state,
-      COMPANION_STATE.OWNERSHIP_CONFLICT,
+      COMPANION_STATE.READY,
     );
-    await assert.rejects(
-      ownedClient.sync({
-        baseURL: 'http://127.0.0.1:3456/v1',
-        apiKey: API_SECRET,
-        models: [model('openai/gpt-5')],
-      }),
-      errorCode('native_menu_ownership_conflict'),
-    );
+    const reconciled = await ownedClient.sync({
+      baseURL: 'http://127.0.0.1:3456/v1',
+      apiKey: API_SECRET,
+      models: [model('openai/gpt-5')],
+    });
+    assert.equal(reconciled.state, COMPANION_STATE.READY);
     assert.equal(owned.daemon.workspacePosts, beforePosts);
   } finally {
     await collision.cleanup();
