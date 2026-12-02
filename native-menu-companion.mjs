@@ -1286,6 +1286,26 @@ async function assertSafeAdoption(snapshot, desired, ownership, { allowCreateWit
   return { kind: 'adopt' };
 }
 
+// The daemon may refresh capability metadata (context size, reasoning efforts,
+// output limit) for the same upstream model after a catalog change. Those rows
+// still belong to this plugin: a menu model id derives from its upstream model
+// and protocol. Settling an interrupted write therefore follows the id set and
+// re-manifests from what the daemon actually stored. A present ownership keeps
+// the stricter whole-row check, so a third-party edit stays read-only.
+function sameOwnedModelIds(snapshot, manifest) {
+  if (!manifest) return false;
+  const connection = snapshot.connections.find(row => row.id === NATIVE_MENU_CONNECTION_ID);
+  if (!connection
+      || fingerprint(comparableConnection(connection)) !== manifest.connectionFingerprint) {
+    return false;
+  }
+  const expected = manifestModels(manifest);
+  const referenced = snapshot.models.filter(row =>
+    row.connectionId === NATIVE_MENU_CONNECTION_ID);
+  return referenced.length === expected.size
+    && referenced.every(row => expected.has(row.id));
+}
+
 function assertManifestMatches(snapshot, ownership) {
   if (ownership.state !== 'present') return;
   const connection = snapshot.connections.find(row => row.id === NATIVE_MENU_CONNECTION_ID);
@@ -1364,7 +1384,11 @@ async function settlePendingOwnership(inspected, ownership, nowValue) {
   const { snapshot } = inspected;
   const pending = ownership.pending;
   if (pending.operation === 'sync') {
-    if (manifestMatchesSnapshot(snapshot, pending.after)) {
+    // The applied rows may carry refreshed capability metadata for the same
+    // upstream models. Settle on the owned id set and re-manifest from what
+    // the daemon actually stored, so a catalog refresh cannot wedge the
+    // pending write into an ownership conflict forever.
+    if (sameOwnedModelIds(snapshot, pending.after)) {
       if (foreignRowsFingerprint(snapshot, pending.after) !== pending.foreignFingerprint) {
         throw companionError('native_menu_foreign_config_changed');
       }

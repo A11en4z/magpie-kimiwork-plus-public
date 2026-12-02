@@ -442,6 +442,33 @@ test('boot forwards ready.lang, theme and the relative service URL', async () =>
   }
 });
 
+test('boot opens the service when the bridge handshake never answers', async () => {
+  let target;
+  const timers = fakeTimers();
+  const nodes = { heading: new Element('h1'), message: new Element('p'), retry: new Element('button'), open: new Element('a') };
+  nodes.retry.hidden = true;
+  const document = { documentElement: {}, getElementById: id => nodes[id] };
+  const never = new Promise(() => {});
+  const running = runInNewContext(boot, {
+    URL, document, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
+    navigator: { language: 'en' },
+    window: { magpie: { ready: never, options: { get: () => never }, service: '' } },
+    location: {
+      href: 'http://127.0.0.1:8080/plugin/index.html', hostname: '127.0.0.1',
+      replace(value) { target = value; },
+    },
+  });
+  await tick();
+  timers.advance(1200);
+  await tick();
+  timers.advance(1500);
+  await tick();
+  await running;
+  assert.ok(target, 'the guide page still reaches its service');
+  assert.equal(new URL(target).origin, 'http://127.0.0.1:3491');
+  assert.equal(nodes.open.hidden, false, 'the manual fallback stays available');
+});
+
 test('boot defaults to English and localizes the remote-host explanation', async () => {
   for (const lang of [undefined, 'en', 'zh']) {
     let target;

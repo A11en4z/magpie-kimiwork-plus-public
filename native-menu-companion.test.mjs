@@ -1951,6 +1951,55 @@ test('an interrupted workspace write is reconciled from persisted pending owners
   }
 });
 
+test('a catalog refresh settles an interrupted write instead of wedging ownership', async () => {
+  const f = await fixture({
+    autoSync: { state: 'synced', pending: false },
+    integration: { state: 'ready', imported: true, applied: true, adopted: true },
+  });
+  try {
+    const client = f.companion();
+    const firstModel = model('openai/gpt-5');
+    const secondModel = model('openai/gpt-5-mini');
+    await client.sync({
+      baseURL: 'http://127.0.0.1:3456/v1',
+      apiKey: API_SECRET,
+      models: [firstModel],
+    });
+    f.daemon.dropWorkspaceResponses = 1;
+    await assert.rejects(
+      client.sync({
+        baseURL: 'http://127.0.0.1:4567/v1',
+        apiKey: UPDATED_API_SECRET,
+        models: [firstModel, secondModel],
+      }),
+      errorCode('native_menu_daemon_unavailable'),
+    );
+    // The daemon refreshed capability metadata from the live catalog after
+    // applying the rows. The ids and upstream models are unchanged.
+    await f.daemon.mutate(config => {
+      for (const row of config.models) {
+        if (row.connectionId === NATIVE_MENU_CONNECTION_ID) row.maxOutputTokens = 999999;
+      }
+    });
+
+    const recovered = await client.sync({
+      baseURL: 'http://127.0.0.1:4567/v1',
+      apiKey: UPDATED_API_SECRET,
+      models: [firstModel, secondModel],
+    });
+    assert.equal(recovered.state, COMPANION_STATE.READY);
+    assert.equal(recovered.changed, true);
+    const settledOwnership = JSON.parse(await fs.readFile(
+      path.join(f.directory, NATIVE_MENU_OWNERSHIP_FILE),
+      'utf8',
+    ));
+    assert.equal(settledOwnership.pending, null);
+    assert.equal(settledOwnership.manifest.models.length, 2);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('a persisted reacquire retries after restart even when foreign rows existed at release', async () => {
   const f = await fixture();
   const rawFetch = globalThis.fetch;
