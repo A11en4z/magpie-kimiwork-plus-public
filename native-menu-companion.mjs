@@ -2049,7 +2049,11 @@ export function createNativeMenuCompanion({
         : null;
       if (configurationUnchanged
           && credentialUnchanged
-          && (!desired.managed || managedTakeoverActive)) {
+          && (!desired.managed
+            || (managedTakeoverActive && snapshot.autoSync?.state === 'synced'))) {
+        // A daemon that restarted keeps the rows but loses the evidence that
+        // it synced them. Re-post the same workspace so the native menu is
+        // verified again instead of a no-op leaving it "write not verified".
         const manifest = adoption.kind === 'adopt' || ownership.state !== 'present'
           ? manifestForSnapshot(snapshot, desiredManifest, now())
           : ownership.manifest;
@@ -2117,10 +2121,15 @@ export function createNativeMenuCompanion({
             );
           }
 
+          let workspaceWritten = false;
+          // A daemon restart keeps the rows but not the evidence that it
+          // synced them. Write the same workspace once to obtain fresh
+          // evidence instead of leaving the directory "write not verified".
+          const needsWrite = !configurationUnchanged || !credentialUnchanged
+            || snapshot.autoSync?.state !== 'synced';
           let verified;
           let manifest;
-          let workspaceWritten = false;
-          if (!configurationUnchanged || !credentialUnchanged) {
+          if (needsWrite) {
             const currentPayload = syncPayload(current, desired, ownership, desiredManifest);
             verifyForeignPreserved(prepared.foreign, currentPayload.foreign);
             const response = await postWorkspace(

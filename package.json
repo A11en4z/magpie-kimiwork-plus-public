@@ -1,6 +1,6 @@
 {
   "name": "magpie-kimiwork-plus-preview",
-  "version": "0.1.8-native-menu.15",
+  "version": "0.1.8-native-menu.16",
   "description": "Kimi desktop Work as a Magpie agent, using the models configured in Magpie",
   "type": "module",
   "main": "./index.mjs",

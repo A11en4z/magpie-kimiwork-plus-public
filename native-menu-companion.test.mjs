@@ -583,6 +583,47 @@ test('managed sync is idempotent after ownership and takeover are verified', asy
   }
 });
 
+test('managed sync re-posts when the daemon keeps no sync evidence', async () => {
+  const f = await fixture({
+    autoSync: { state: 'synced', pending: false },
+    integration: {
+      state: 'ready',
+      imported: true,
+      applied: true,
+      adopted: true,
+    },
+  });
+  try {
+    const input = {
+      baseURL: 'http://127.0.0.1:3456/v1',
+      apiKey: API_SECRET,
+      managed: true,
+      models: [model('openai/gpt-5')],
+    };
+    const client = f.companion();
+    await client.sync(input);
+    const posts = f.daemon.workspacePosts;
+    // A restart keeps the rows but resets the evidence that they were synced.
+    f.daemon.setNative({
+      autoSync: { state: 'idle', pending: false },
+      integration: { state: 'ready', imported: true, applied: true, adopted: true },
+    });
+    f.daemon.beforeWorkspace = async ({ post }) => {
+      if (post === posts + 1) f.daemon.autoSync = { state: 'synced', pending: false };
+      return 'ok';
+    };
+
+    const again = await client.sync(input);
+    assert.equal(f.daemon.workspacePosts, posts + 1);
+    assert.equal(again.readiness, 'ready');
+    assert.equal(again.sync, 'synced');
+    assert.equal(f.daemon.workspacePosts, posts + 1);
+  } finally {
+    f.daemon.beforeWorkspace = null;
+    await f.cleanup();
+  }
+});
+
 test('managed sync reads saved rows even when active rows differ or are stale', async () => {
   const f = await fixture({
     config: {
