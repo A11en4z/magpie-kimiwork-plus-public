@@ -759,6 +759,7 @@ function normalizeDaemonSnapshot(health, state, endpoint) {
     autoTakeoverState: isRecord(state.integration?.autoTakeover)
       ? state.integration.autoTakeover
       : null,
+    gateway: isRecord(state.gateway) ? { state: state.gateway.state, url: state.gateway.url } : null,
     integration: isRecord(state.integration) ? state.integration : null,
     autoSync: isRecord(state.integration?.autoSync) ? state.integration.autoSync : null,
     connections,
@@ -1425,20 +1426,104 @@ const AUTO_SYNC_BLOCKED_STATES = new Set(['requires_restart', 'failed']);
 
 export const STALE_NATIVE_CATALOG = 'native_catalog_stale_models';
 
-// The daemon can mark a reduced catalog as synced when all remaining
-// aliases exist in Kimi, even if the previous aliases are still present.
-export function nativeCatalogHasStaleModels(integration, modelCount) {
+export function managedModelsOf(snapshot) {
+  return rowsOf(snapshot?.models).filter(row => row?.connectionId === NATIVE_MENU_CONNECTION_ID);
+}
+
+export function managedAliasValidation(integration, managedModels) {
+  const models = Array.isArray(managedModels) ? managedModels : [];
+  const aliases = integration?.aliases;
+  if (!isRecord(aliases)) return { valid: false, stale: false, aliases: [] };
+  if (!models.length) return { valid: false, stale: true, aliases: [] };
+  const modelIDs = models.map(row => textOf(row?.id));
+  const keys = Object.keys(aliases);
+  const values = keys.map(key => aliases[key]);
+  const uniqueValues = new Set(values);
+  const valid = keys.length === modelIDs.length
+    && new Set(modelIDs).size === modelIDs.length
+    && modelIDs.every(id => id && Object.hasOwn(aliases, id))
+    && values.every(alias => typeof alias === 'string' && alias.length > 0)
+    && uniqueValues.size === values.length;
+  return { valid, stale: !valid, aliases: valid ? values : [] };
+}
+
+// The daemon readback can cover the whole Kimi account directory. Verify
+// only the managed model IDs and aliases owned by this plugin; additional
+// account models are deliberately ignored.
+export function readbackVerification(snapshot, managedModels = managedModelsOf(snapshot)) {
+  const integration = snapshot?.integration;
   const readback = integration?.readback;
-  if (integration?.applied !== true || readback?.active !== true
-      || readback.accountVerified !== true || readback.reason
-      || !Number.isSafeInteger(modelCount) || modelCount <= 0
-      || !Number.isSafeInteger(readback.models) || readback.models <= modelCount
-      || !isRecord(integration.aliases) || !Array.isArray(readback.aliases)) return false;
-  const expected = new Set(Object.values(integration.aliases));
+  const models = Array.isArray(managedModels) ? managedModels : [];
+  const empty = { managedCount: models.length, matchedCount: 0, aliases: [] };
+  if (!isRecord(readback)) return { state: 'absent', ...empty };
+  const aliasCheck = managedAliasValidation(integration, models);
+  if (aliasCheck.stale) return { state: 'stale', ...empty, aliases: aliasCheck.aliases };
+  if (!aliasCheck.valid || !Array.isArray(readback.aliases)) {
+    return { state: 'unverified', ...empty, aliases: aliasCheck.aliases };
+  }
+  if (!Number.isSafeInteger(readback.models) || readback.models < 0) {
+    return { state: 'unverified', ...empty, aliases: aliasCheck.aliases };
+  }
+  if (readback.aliases.some(alias => typeof alias !== 'string' || alias.length === 0)) {
+    return { state: 'unverified', ...empty, aliases: aliasCheck.aliases };
+  }
   const actual = new Set(readback.aliases);
-  return expected.size === modelCount
-    && actual.size === readback.models
-    && [...expected].every(alias => typeof alias === 'string' && alias.length > 0 && actual.has(alias));
+  const matchedCount = aliasCheck.aliases.filter(alias => actual.has(alias)).length;
+  if (readback.models < models.length || matchedCount !== aliasCheck.aliases.length) {
+    return {
+      state: 'stale', managedCount: models.length, matchedCount, aliases: aliasCheck.aliases,
+    };
+  }
+  const gatewayURL = normalizeBaseURL(snapshot?.gateway?.url);
+  const verified = integration?.applied === true
+    && readback.active === true
+    && readback.accountVerified === true
+    && !cleanText(readback.reason)
+    && readback.profilePresent === true
+    && readback.storePresent === true
+    && readback.configPresent === true
+    && cleanText(readback.credentialRef)
+    && readback.credentialRef === integration.credentialRef
+    && snapshot?.gateway?.state === 'running'
+    && gatewayURL === snapshot.gateway.url
+    && readback.url === snapshot.gateway.url
+    && rowsOf(snapshot.activeConnections).some(row =>
+      row?.id === NATIVE_MENU_CONNECTION_ID && row.apiKeySet === true);
+  return {
+    state: verified ? 'verified' : 'unverified',
+    managedCount: models.length,
+    matchedCount,
+    aliases: aliasCheck.aliases,
+  };
+}
+
+// Kimi may retain account models that Magpie does not manage. Compare only
+// the model rows and aliases owned by this integration.
+export function nativeCatalogHasStaleModels(integration, managedModels) {
+  if (integration?.applied !== true || integration?.readback?.active !== true
+      || integration.readback.accountVerified !== true || cleanText(integration.readback.reason)
+      || !Array.isArray(managedModels) || !managedModels.length
+      || !Number.isSafeInteger(integration.readback.models)
+      || integration.readback.models < 0
+      || !Array.isArray(integration.readback.aliases)) return false;
+  const aliasCheck = managedAliasValidation(integration, managedModels);
+  if (aliasCheck.stale) return true;
+  if (!aliasCheck.valid) return false;
+  const actualAliases = integration.readback.aliases;
+  if (actualAliases.some(alias => typeof alias !== 'string' || alias.length === 0)) return false;
+  const actual = new Set(actualAliases);
+  return integration.readback.models < managedModels.length
+    || aliasCheck.aliases.some(alias => !actual.has(alias));
+}
+
+// A restarted daemon can have an idle queue and an already applied directory.
+// Accept the directory only after the active account and owned aliases verify.
+function verifiedIdleDirectory(snapshot) {
+  const { integration: i, autoSync } = snapshot;
+  if (autoSync?.state !== 'idle' || autoSync.pending || autoSync.reason
+      || !snapshot.autoTakeover || i?.state !== 'ready' || i.applied !== true || i.imported !== true
+      || i.routeCleanupPending || i.reason) return false;
+  return readbackVerification(snapshot).state === 'verified';
 }
 
 function nativeEvidence(snapshot, {
@@ -1447,7 +1532,10 @@ function nativeEvidence(snapshot, {
   managedPending = false,
 } = {}) {
   const autoSync = snapshot.autoSync;
-  const sync = cleanText(autoSync?.state, 64) || 'unavailable';
+  const verification = !release && managedTakeover ? readbackVerification(snapshot) : null;
+  const readbackKnown = Boolean(verification && verification.state !== 'absent');
+  const verifiedIdle = !release && managedTakeover && verifiedIdleDirectory(snapshot);
+  const sync = verifiedIdle ? 'synced' : cleanText(autoSync?.state, 64) || 'unavailable';
   const syncReason = cleanText(autoSync?.reason, 256);
   const syncPending = autoSync?.pending === true;
   const integration = isRecord(snapshot.integration) ? snapshot.integration : {};
@@ -1467,9 +1555,12 @@ function nativeEvidence(snapshot, {
     readiness = 'pending';
     reason = syncReason || `native_sync_${sync}`;
   } else if (!release && managedTakeover && sync === 'synced'
-      && nativeCatalogHasStaleModels(integration, snapshot.models.length)) {
+      && readbackKnown && verification.state === 'stale') {
     readiness = 'pending';
     reason = STALE_NATIVE_CATALOG;
+  } else if (!release && managedTakeover && sync === 'synced'
+      && readbackKnown && verification.state !== 'verified') {
+    reason = 'native_readback_unverified';
   } else if (sync === 'synced') {
     readiness = 'ready';
     reason = '';
@@ -1490,6 +1581,8 @@ function nativeEvidence(snapshot, {
     sync,
     syncReason: reason,
     syncPending,
+    ...(readbackKnown && Number.isSafeInteger(verification.matchedCount)
+      ? { importedCount: verification.matchedCount } : {}),
     takeover: managedPending
       ? 'managed_pending'
       : managedTakeover && snapshot.autoTakeover
@@ -2045,13 +2138,16 @@ export function createNativeMenuCompanion({
       const takeoverBaseline = desired.managed
         ? managedTakeoverBaseline(ownership, snapshot)
         : null;
+      const currentEvidence = desired.managed ? readbackVerification(snapshot) : null;
+      const readbackKnown = currentEvidence && currentEvidence.state !== 'absent';
+      const managedEvidenceReady = !desired.managed
+        || (managedTakeoverActive && snapshot.autoSync?.pending !== true
+          && ((snapshot.autoSync?.state === 'synced'
+            && (!readbackKnown || currentEvidence.state === 'verified'))
+            || verifiedIdleDirectory(snapshot)));
       if (configurationUnchanged
           && credentialUnchanged
-          && (!desired.managed
-            || (managedTakeoverActive && snapshot.autoSync?.state === 'synced'))) {
-        // A daemon that restarted keeps the rows but loses the evidence that
-        // it synced them. Re-post the same workspace so the native menu is
-        // verified again instead of a no-op leaving it "write not verified".
+          && managedEvidenceReady) {
         const staleManifest = ownership.state === 'present'
           && !manifestMatchesSnapshot(snapshot, ownership.manifest);
         const manifest = adoption.kind === 'adopt' || ownership.state !== 'present' || staleManifest
@@ -2125,8 +2221,18 @@ export function createNativeMenuCompanion({
           // A daemon restart keeps the rows but not the evidence that it
           // synced them. Write the same workspace once to obtain fresh
           // evidence instead of leaving the directory "write not verified".
+          const currentVerification = readbackVerification(current);
+          const readbackKnown = currentVerification.state !== 'absent';
+          const staleCatalog = nativeCatalogHasStaleModels(
+            current.integration,
+            managedModelsOf(current),
+          );
           const needsWrite = !configurationUnchanged || !credentialUnchanged
-            || snapshot.autoSync?.state !== 'synced';
+            || current.autoSync?.pending === true
+            || staleCatalog
+            || (current.autoSync?.state !== 'synced'
+              && !verifiedIdleDirectory(current))
+            || (readbackKnown && currentVerification.state !== 'verified');
           let verified;
           let manifest;
           if (needsWrite) {

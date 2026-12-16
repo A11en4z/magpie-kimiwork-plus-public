@@ -123,15 +123,26 @@ async function page({ lang = 'en', state = initial(), failures = 0, failureCode 
     createElement: tagName => new Element(tagName, '', all),
   };
   const calls = [];
-  let pollNative;
+  let pollNative, expired = false, reloads = 0;
   runInNewContext(script, {
-    URL, document,
+    URL, document, location: { replace() { reloads++; } },
     setInterval(callback) { pollNative = callback; },
     fetch: async (url, options) => {
-      assert.equal(url.href, 'http://127.0.0.1:3491/api/settings');
+      const endpoint = url.pathname;
+      assert.ok(['/api/settings', '/api/native-menu/action', '/api/diagnostics'].includes(endpoint));
       assert.equal(options.headers['x-fixture-session'], 'fixture-session');
       const body = options.body === undefined ? undefined : JSON.parse(options.body);
-      calls.push({ method: options.method, body });
+      calls.push({ method: options.method, body, endpoint });
+      if (expired) return { ok: false, json: async () => ({ error: 'invalid_session' }) };
+      if (endpoint === '/api/diagnostics') {
+        return { ok: true, json: async () => structuredClone({
+          schemaVersion: 1, generatedAt: '2026-12-16T00:00:00.000Z', ...(state.nativeMenu?.diagnostics || {}),
+        }) };
+      }
+      if (endpoint === '/api/native-menu/action') {
+        if (body.action === 'restore-connection') state.nativeMenu.requested.mode = 'fixed';
+        return { ok: true, json: async () => structuredClone(state) };
+      }
       if (options.method === 'POST') {
         if (failures-- > 0) {
           if (failureCode === 'settings_partially_saved') state.primaryModel = body.primaryModel;
@@ -152,8 +163,12 @@ async function page({ lang = 'en', state = initial(), failures = 0, failureCode 
   return {
     node, state, document, radios,
     pollNative: () => pollNative(),
+    expire() { expired = true; },
+    get reloads() { return reloads; },
     selected: id => radios(id).find(input => input.checked)?.value ?? '',
-    posts: () => calls.filter(call => call.method === 'POST').map(call => call.body),
+    posts: () => calls.filter(call => call.method === 'POST' && call.endpoint === '/api/settings').map(call => call.body),
+    actions: () => calls.filter(call => call.endpoint === '/api/native-menu/action').map(call => call.body),
+    calls: () => calls,
     async choose(id, value) {
       assert.ok(node(id), `${id} must provide a radio group`);
       assert.equal(node(id).tagName, 'FIELDSET', `${id} must offer radio rows rather than a native select`);
@@ -193,6 +208,32 @@ test('native setup progress exposes the authorization retry after the background
   view.state.nativeMenu.status.routeRepairState = 'restart_required';
   await view.pollNative();
   assert.match(view.node('native-menu-status').textContent, /Restart Magpie once/);
+});
+
+test('ready menus keep tracking conflicts and verified counts', async () => {
+  const view = await page({ lang: 'zh', state: { ...initial(), nativeMenu: {
+    requested: { mode: 'native', followVisible: true, modelIds: [] },
+    status: { state: 'ready', sync: 'synced', importedCount: 3, automatic: true, takeover: 'managed' },
+  } } });
+  assert.match(view.node('native-menu-status').textContent, /Magpie 可见 3.*Kimi 已导入 3/);
+  view.state.nativeMenu.status = { state: 'native_menu_sync_failed', reason: 'foreign_model', readiness: 'blocked' };
+  await view.pollNative();
+  assert.match(view.node('native-menu-status').textContent, /配置冲突/);
+  view.expire();
+  await view.pollNative();
+  assert.equal(view.reloads, 1);
+  assert.equal(view.posts().length, 0);
+});
+
+test('a restarted settings service does not replay writes or discard a model draft', async () => {
+  const view = await page();
+  await view.choose('primary', 'fixture/other');
+  view.expire();
+  await view.save();
+  await view.refresh();
+  assert.equal(view.reloads, 0);
+  assert.equal(view.posts().length, 1);
+  assert.equal(view.selected('primary'), 'fixture/other');
 });
 
 const words = {
@@ -921,3 +962,56 @@ for (const lang of ['en', 'zh']) {
     await context.save(); assert.deepEqual(context.posts(), []);
   });
 }
+
+
+test('diagnostics and recovery actions stay visible and actionable from the native panel', async () => {
+  const diagnostics = {
+    gateway: { connected: true, catalog: true },
+    desktop: { running: true, version: '3.2.33.50', runtimeVersion: '1.0.22' },
+    backend: { state: 'running', running: true, version: '1.1.24' },
+    compatibility: { state: 'supported', reason: '' },
+    conflict: { detected: false, plugin: '' },
+    visibleModels: 3, importedModels: 3, consistency: 'consistent',
+    lastSyncAt: 1700000000000, checkedAt: 1700000001000, reason: '',
+  };
+  const state = { ...initial(), nativeMenu: {
+    requested: { mode: 'native', followVisible: true, modelIds: [] },
+    status: { state: 'ready', sync: 'synced', importedCount: 3, automatic: true, takeover: 'managed' },
+    diagnostics,
+  } };
+  const view = await page({ lang: 'zh', state });
+  assert.equal(view.node('native-menu-diagnostics').hidden, false);
+  assert.match(view.node('native-diag-gateway').textContent, /已连接/);
+  const desktop = view.node('native-diag-desktop').textContent;
+  assert.match(desktop, /已运行/); assert.match(desktop, /3\.2\.33\.50/);
+  assert.match(desktop, /1\.0\.22/); assert.match(desktop, /已验证/);
+  assert.match(view.node('native-diag-backend').textContent, /运行中.*1\.1\.24/);
+  assert.equal(view.node('native-diag-visible').textContent, '3');
+  assert.equal(view.node('native-diag-imported').textContent, '3');
+  assert.match(view.node('native-diag-consistency').textContent, /一致/);
+  assert.notEqual(view.node('native-diag-sync').textContent, '暂无记录');
+  assert.equal(view.node('native-diag-conflict-row').hidden, true);
+  assert.equal(view.node('native-resync').disabled, false);
+  view.node('native-resync').click(); await tick();
+  assert.deepEqual(view.actions(), [{ action: 'resync' }]);
+  assert.match(view.node('notice').textContent, /已重新核对同步/);
+  view.node('native-export-diagnostics').click(); await tick();
+  assert.ok(view.calls().some(call => call.endpoint === '/api/diagnostics'));
+  assert.match(view.node('notice').textContent, /诊断信息已导出/);
+
+  view.state.nativeMenu.requested.mode = 'native';
+  view.state.nativeMenu.status = { state: 'native_menu_plugin_conflict', readiness: 'blocked', sync: 'blocked', takeover: 'disabled' };
+  view.state.nativeMenu.diagnostics = {
+    ...diagnostics,
+    conflict: { detected: true, plugin: '@magpie-community/kimi-desktop' },
+    consistency: 'mismatch', importedModels: 5,
+  };
+  await view.pollNative();
+  assert.equal(view.node('native-diag-conflict-row').hidden, false);
+  assert.match(view.node('native-diag-conflict').textContent, /@magpie-community\/kimi-desktop/);
+  assert.match(view.node('native-diag-consistency').textContent, /不一致/);
+  assert.match(view.node('native-menu-status').textContent, /其他 Kimi 插件/);
+
+  view.node('native-restore').click(); await tick();
+  assert.deepEqual(view.actions()[1], { action: 'restore-connection' });
+});

@@ -1666,31 +1666,47 @@ describe('createNativeMenuSupervisor', () => {
   }
 
   const catalogURL = 'http://127.0.0.1:4343/v1';
+  const managedRow = { id: 'provider/visible', connectionId: 'magpie-native-menu' };
+  const syncedIntegration = {
+    desktop: { managed: true },
+    autoSync: { state: 'synced', reason: '' },
+    autoTakeover: { enabled: true },
+    applied: true,
+    aliases: { 'provider/visible': 'visible-alias' },
+  };
   const staleCatalog = {
     gateway: { state: 'running', url: catalogURL, modelCount: 1, activeRequests: 0 },
     connections: { active: [{ id: 'magpie-native-menu' }] },
+    models: [managedRow],
     integration: {
-      desktop: { managed: true },
-      autoSync: { state: 'synced', reason: '' },
-      autoTakeover: { enabled: true },
-      applied: true,
-      aliases: { 'provider/visible': 'visible-alias' },
+      ...syncedIntegration,
       readback: {
         url: catalogURL, active: true, accountVerified: true,
-        models: 2, aliases: ['hidden-alias', 'visible-alias'],
+        models: 2, aliases: ['account-alias', 'other-account-alias'],
       },
     },
   };
-  for (const [name, state] of [
+  const extraAccountCatalog = {
+    ...staleCatalog,
+    integration: {
+      ...syncedIntegration,
+      readback: {
+        url: catalogURL, active: true, accountVerified: true,
+        models: 2, aliases: ['account-alias', 'visible-alias'],
+      },
+    },
+  };
+  for (const [name, state, retries] of [
     ['a deferred native sync', {
       integration: {
         desktop: { managed: true },
         autoSync: { state: 'deferred_offline', reason: 'kimi_not_running' },
       },
-    }],
-    ['a synced catalog with stale aliases', staleCatalog],
+    }, true],
+    ['a synced catalog with a missing owned alias', staleCatalog, true],
+    ['a synced catalog with extra Kimi account models', extraAccountCatalog, false],
   ]) {
-    test(`retries ${name} once Kimi is running and managed`, async () => {
+    test((retries ? 'retries ' : 'does not retry ') + name + ' once Kimi is running and managed', async () => {
       const f = await fixture();
       const actions = [];
       let operation = null;
@@ -1726,13 +1742,19 @@ describe('createNativeMenuSupervisor', () => {
           },
         });
         await supervisor.ensureStarted();
-        expect(await supervisor.retryBundledNativeSync()).toEqual({
-          state: 'native_menu_supervisor_auto_sync_dispatched',
-          action: 'connect-kimi',
-          verified: true,
-          restartRequired: false,
-        });
-        expect(actions).toEqual(['connect-kimi']);
+        const result = await supervisor.retryBundledNativeSync();
+        if (retries) {
+          expect(result).toEqual({
+            state: 'native_menu_supervisor_auto_sync_dispatched',
+            action: 'connect-kimi',
+            verified: true,
+            restartRequired: false,
+          });
+          expect(actions).toEqual(['connect-kimi']);
+        } else {
+          expect(result.state).toBe('native_menu_supervisor_auto_sync_not_required');
+          expect(actions).toEqual([]);
+        }
       } finally { await f.cleanup(); }
     });
   }

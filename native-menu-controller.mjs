@@ -8,11 +8,13 @@ import {
 import path from 'node:path';
 import { compileNativeMenuModels } from './native-menu-catalog.mjs';
 import { STALE_NATIVE_CATALOG } from './native-menu-companion.mjs';
+import { evaluateKimiCompatibility } from './kimi-compatibility.mjs';
 
 const CONFIG_FILE = 'native-menu.json';
 const API_KEY_FILE = 'native-menu-key';
 const PREPARATION_STATE_FILE = 'native-menu-preparation.json';
 const ROUTE_REPAIR_STATE_FILE = 'native-menu-route-repair.json';
+const LAST_SYNC_FILE = 'native-menu-last-sync.json';
 const RECONCILE_INTERVAL_MS = 5000;
 const CONNECTION_CONFIRM_MS = 20000;
 const NATIVE_SYNC_RETRY_MS = 60000;
@@ -21,6 +23,9 @@ const VISIBLE = { mode: 'native', modelIds: [] };
 const NATIVE_PREPARATION_REASONS = new Set(['native_prepare_required', 'native_import_feature_disabled']);
 const NATIVE_ROUTE_IDENTITY_REASON = 'base_url_changed';
 const NATIVE_OFFLINE_SYNC_REASONS = new Set(['kimi_not_running', 'native_sync_deferred_offline']);
+const RUNTIME_PROBE_FAILURE_REASONS = new Set([
+  'foreign_model', 'foreign_provider', 'native_readback_unverified', 'native_import_feature_disabled',
+]);
 const ROUTE_REPAIR_STATES = new Set([
   'repairing',
   'repaired',
@@ -198,7 +203,7 @@ async function loadOrCreateApiKey(stateDir) {
 
 export async function createNativeMenuController({
   stateDir, companion, supervisor, legacyGuard, followVisible = false, handoff = false,
-  now = Date.now, reconcileIntervalMs = RECONCILE_INTERVAL_MS,
+  companionStateDir = stateDir, now = Date.now, reconcileIntervalMs = RECONCILE_INTERVAL_MS,
 }) {
   const file = path.join(stateDir, CONFIG_FILE);
   const preparationFile = path.join(stateDir, PREPARATION_STATE_FILE);
@@ -219,6 +224,13 @@ export async function createNativeMenuController({
     return null;
   });
   let preference = initial;
+  let lastSyncAt = 0;
+  try {
+    const saved = JSON.parse(await fs.readFile(path.join(stateDir, LAST_SYNC_FILE), 'utf8'));
+    if (saved?.schemaVersion === 1 && Number.isSafeInteger(saved.lastSyncAt) && saved.lastSyncAt > 0) {
+      lastSyncAt = saved.lastSyncAt;
+    }
+  } catch { /* No previous confirmed synchronization. */ }
   let status = { state: invalid ? 'native_menu_config_invalid'
     : initial.releasePending ? 'native_menu_release_pending'
       : initial.shutdownReleasePending ? 'native_menu_shutdown_release_pending'
@@ -237,6 +249,15 @@ export async function createNativeMenuController({
   let preparationRetryRequested = false;
   let routeRepairRetryRequested = false;
   let nativeSyncRetryAt = 0;
+  let visibleModelCount = null;
+  let lastImportedCount = null;
+  let modelConsistency = 'unknown';
+  let lastCheckedAt = 0;
+  let runtimeVerified = false;
+  let runtimeProbeFailed = false;
+  let fixedResidueChecked = false;
+  let fixedResidueNextAt = 0;
+  let previousReady = false;
   let apiKeyPromise;
   const apiKey = () => {
     apiKeyPromise ??= loadOrCreateApiKey(stateDir).catch(error => {
@@ -246,16 +267,122 @@ export async function createNativeMenuController({
     return apiKeyPromise;
   };
 
+  function compatibilityNow() {
+    if (typeof adapter?.nativeMenuEnvironment !== 'function') {
+      return { state: 'supported', reason: '', allowWrites: true, desktopVersion: '', runtimeVersion: '' };
+    }
+    let environment = {};
+    try { environment = adapter.nativeMenuEnvironment() || {}; } catch { environment = {}; }
+    return evaluateKimiCompatibility({
+      version: environment.desktopVersion,
+      runtimeVersion: environment.runtimeVersion,
+      runtimeVerified,
+      probeFailed: runtimeProbeFailed,
+    });
+  }
+
+  function backendSnapshot() {
+    let raw = null;
+    try { raw = typeof supervisor?.status === 'function' ? supervisor.status() : null; } catch { raw = null; }
+    if (!raw || typeof raw !== 'object') return { state: 'unverified', running: false, version: '' };
+    const state = raw.state === 'native_menu_supervisor_ready' ? 'running'
+      : typeof raw.state === 'string' ? raw.state.replace(/^native_menu_supervisor_/, '') : 'unknown';
+    const version = [raw.endpoint?.version, raw.endpoint?.buildId, raw.installation?.buildId]
+      .find(value => typeof value === 'string' && value) || '';
+    return { state: safeCode(state, 'unknown'), running: state === 'running', version: version.slice(0, 80) };
+  }
+
+  function diagnosticsSnapshot() {
+    let gatewayConnected = false;
+    try { gatewayConnected = adapter?.readNativeMenuConnection?.().enabled === true; } catch { gatewayConnected = false; }
+    let environment = {};
+    try { environment = typeof adapter?.nativeMenuEnvironment === 'function' ? adapter.nativeMenuEnvironment() || {} : {}; } catch { environment = {}; }
+    const compatibility = compatibilityNow();
+    let conflict = null;
+    try { conflict = typeof adapter?.pluginConflict === 'function' ? adapter.pluginConflict() : null; } catch { conflict = null; }
+    const conflictPlugins = Array.isArray(conflict?.plugins) ? conflict.plugins : [];
+    const conflictPlugin = conflictPlugins.length && typeof conflictPlugins[0]?.name === 'string'
+      ? conflictPlugins[0].name.slice(0, 120) : '';
+    return {
+      gateway: { connected: gatewayConnected, catalog: visibleModelCount !== null },
+      desktop: {
+        running: environment.desktopRunning === true,
+        version: typeof environment.desktopVersion === 'string' ? environment.desktopVersion.slice(0, 64) : '',
+        runtimeVersion: typeof environment.runtimeVersion === 'string' ? environment.runtimeVersion.slice(0, 64) : '',
+      },
+      backend: backendSnapshot(),
+      compatibility: { state: compatibility.state, reason: compatibility.reason || '' },
+      conflict: { detected: conflict?.conflict === true, plugin: conflictPlugin },
+      visibleModels: Number.isSafeInteger(visibleModelCount) && visibleModelCount >= 0 ? visibleModelCount : null,
+      importedModels: Number.isSafeInteger(lastImportedCount) && lastImportedCount >= 0 ? lastImportedCount : null,
+      consistency: modelConsistency,
+      lastSyncAt: Number.isSafeInteger(lastSyncAt) && lastSyncAt > 0 ? lastSyncAt : null,
+      checkedAt: Number.isSafeInteger(lastCheckedAt) && lastCheckedAt > 0 ? lastCheckedAt : null,
+      reason: typeof status.reason === 'string' ? status.reason : '',
+    };
+  }
+
   function read() {
     return {
       requested: { mode: preference.mode, modelIds: followVisible ? [] : [...preference.modelIds],
         ...(followVisible ? { followVisible: true } : {}) },
       status: { ...status },
+      diagnostics: diagnosticsSnapshot(),
     };
+  }
+
+  function readDiagnostics() {
+    return {
+      schemaVersion: 1,
+      generatedAt: new Date(now()).toISOString(),
+      mode: preference.mode,
+      ...diagnosticsSnapshot(),
+    };
+  }
+
+  async function saveLastSync() {
+    const file = path.join(stateDir, LAST_SYNC_FILE);
+    const temporary = file + '.' + randomBytes(8).toString('hex') + '.tmp';
+    try {
+      await fs.writeFile(temporary, JSON.stringify({ schemaVersion: 1, lastSyncAt }) + '\n', {
+        flag: 'wx', mode: 0o600,
+      });
+      await fs.rename(temporary, file);
+    } catch { /* The next confirmed synchronization retries the timestamp. */ }
+    finally { await fs.unlink(temporary).catch(() => {}); }
+  }
+
+  async function noteSyncResult(result, expectedCount) {
+    const imported = Number.isSafeInteger(result?.importedCount) && result.importedCount >= 0
+      ? result.importedCount : null;
+    lastImportedCount = imported;
+    if (result?.readiness === 'ready') {
+      modelConsistency = imported === null ? 'unknown'
+        : imported === expectedCount ? 'consistent' : 'mismatch';
+      const synchronized = !previousReady || result.changed === true || result.posted === true
+        || result.credentialRefreshed === true;
+      if (synchronized) {
+        lastSyncAt = now();
+        await saveLastSync();
+      }
+      previousReady = true;
+    } else {
+      previousReady = false;
+      if (result?.syncReason === STALE_NATIVE_CATALOG
+          || (imported !== null && imported !== expectedCount)) modelConsistency = 'mismatch';
+      else modelConsistency = 'unknown';
+    }
   }
 
   function report(state, extra = {}) {
     status = { state, ...extra };
+    lastCheckedAt = now();
+    if (preference.mode === 'native' && adapter?.nativeMenuState?.ready && adapter.report) {
+      const code = state === 'ready' ? 'native_menu_ready' : state;
+      adapter.report(code, { models: adapter.nativeMenuState.modelIds.length,
+        signedRoles: adapter.nativeMenuState.roleBindingsReady === true,
+        ...(status.reason ? { reason: status.reason } : {}) });
+    }
     return read();
   }
 
@@ -377,7 +504,7 @@ export async function createNativeMenuController({
       models = compileNativeMenuModels(catalog, availableModelIds);
     }
     if (models.some(model => model.contextWindow === null)) throw fail('native_menu_model_context_required');
-    return { models, availableModelIds, missingModelIds };
+    return { models, availableModelIds, missingModelIds, visibleCount: rows.length };
   }
 
   async function closeNativeBridge() {
@@ -396,6 +523,9 @@ export async function createNativeMenuController({
       sync: safeCode(result.sync, 'pending'),
       takeover: safeCode(result.takeover, 'disabled'),
       automatic: result.automatic === true,
+      ...(['foreign_model', 'foreign_provider', 'native_readback_unverified', STALE_NATIVE_CATALOG]
+        .includes(result.syncReason) ? { reason: result.syncReason } : {}),
+      ...(Number.isSafeInteger(result.importedCount) ? { importedCount: result.importedCount } : {}),
     };
   }
 
@@ -408,7 +538,8 @@ export async function createNativeMenuController({
   }
 
   async function stopRuntime() {
-    await supervisor?.stopBundled?.();
+    const stopped = await supervisor?.stopBundled?.();
+    if (stopped?.stopped === false) throw fail('native_menu_bundled_stop_pending');
     runtimeClaimed = false;
     resumePendingUntil = 0;
     reusedEndpoint = undefined;
@@ -429,8 +560,59 @@ export async function createNativeMenuController({
     preference = next;
     workspaceReleased = true;
     connectionReleasePending = '';
+    fixedResidueChecked = true;
+    lastImportedCount = null;
+    modelConsistency = 'unknown';
+    previousReady = false;
     adapter.setNativeMenuMode(false);
     return report('disabled');
+  }
+
+  async function cleanupFixedResidue() {
+    if (!companion || typeof companion.release !== 'function') {
+      fixedResidueChecked = true;
+      return;
+    }
+    if (runtimeClaimed) {
+      if (now() < fixedResidueNextAt) return;
+      try {
+        await stopRuntime();
+        fixedResidueChecked = true;
+      } catch {
+        fixedResidueNextAt = now() + 30000;
+      }
+      return;
+    }
+    if (fixedResidueChecked) return;
+    if (now() < fixedResidueNextAt) return;
+    const ownershipFile = path.join(companionStateDir, 'native-menu-companion.json');
+    const ownershipExists = await fs.lstat(ownershipFile)
+      .then(info => info.isFile() && !info.isSymbolicLink()).catch(() => false);
+    if (!ownershipExists) {
+      fixedResidueChecked = true;
+      return;
+    }
+    try {
+      if (supervisor?.ensureStarted) await ensureRuntime();
+      const result = await companion.release();
+      if (result?.released) {
+        workspaceReleased = true;
+        if (runtimeClaimed) {
+          try { await stopRuntime(); }
+          catch {
+            fixedResidueNextAt = now() + 30000;
+            return;
+          }
+        }
+        connectionReleasePending = '';
+        adapter.setNativeMenuMode?.(false);
+        fixedResidueChecked = true;
+        return;
+      }
+      fixedResidueNextAt = now() + 30000;
+    } catch {
+      fixedResidueNextAt = now() + 30000;
+    }
   }
 
   async function releaseInactiveConnection(code) {
@@ -447,6 +629,9 @@ export async function createNativeMenuController({
         preference = next;
       }
       workspaceReleased = true;
+      lastImportedCount = null;
+      modelConsistency = 'unknown';
+      previousReady = false;
     }
     connectionReleasePending = '';
     return report(code);
@@ -455,17 +640,42 @@ export async function createNativeMenuController({
   async function reconcile(recoveryPreference, {
     allowMissing = true,
     rejectSelectionErrors = false,
+    forceRetry = false,
   } = {}) {
     const desired = recoveryPreference ?? preference;
-    if (closed || invalid || desired.mode !== 'native' || !adapter?.locked) return read();
+    if (closed || invalid || desired.mode !== 'native' || !adapter?.locked) {
+      if (!closed && !invalid && desired.mode === 'fixed' && adapter?.locked) await cleanupFixedResidue();
+      return read();
+    }
     let selectionValidated = false;
     try {
       if (preference.releasePending) return await releaseForFixed();
-      if (connectionReleasePending) return await releaseInactiveConnection(connectionReleasePending);
+      if (connectionReleasePending) {
+        // Finish a marked stop before reclaiming the workspace, even after reconnect.
+        if (handoff && !runtimeClaimed) await ensureRuntime(true);
+        return await releaseInactiveConnection(connectionReleasePending);
+      }
+      const compatibility = compatibilityNow();
+      if (compatibility.state === 'incompatible') {
+        return report(compatibility.reason === 'kimi_runtime_unverified'
+          ? 'native_menu_kimi_runtime_unverified' : 'native_menu_kimi_incompatible', {
+          readiness: 'blocked', sync: 'blocked', takeover: 'disabled',
+          reason: compatibility.reason,
+        });
+      }
+      const conflict = typeof adapter?.pluginConflict === 'function' ? adapter.pluginConflict() : null;
+      if (conflict?.conflict) return report('native_menu_plugin_conflict');
       if (handoff && !runtimeClaimed) await ensureRuntime(true);
       const settings = adapter.readNativeMenuConnection();
+      if (!settings.enabled) {
+        visibleModelCount = null;
+        lastImportedCount = null;
+        modelConsistency = 'unknown';
+        previousReady = false;
+      }
       const selection = settings.enabled
         ? await compileSelection(settings, desired.modelIds, { allowMissing }) : null;
+      if (selection) visibleModelCount = selection.visibleCount;
       if (!selection || (followVisible && selection.availableModelIds.length === 0)) {
         const code = selection ? 'native_menu_catalog_empty' : 'native_menu_not_connected';
         if (handoff && !workspaceReleased) {
@@ -510,6 +720,17 @@ export async function createNativeMenuController({
         });
       }
       if (!bridge.ready) return report(safeCode(bridge.code, 'native_menu_bridge_unavailable'));
+      if (compatibility.state === 'unverified' && typeof adapter.verifyNativeMenuForwarding === 'function') {
+        let forwarding = null;
+        try { forwarding = await adapter.verifyNativeMenuForwarding(); } catch { forwarding = null; }
+        if (forwarding?.ready !== true) {
+          runtimeProbeFailed = true;
+          return report('native_menu_kimi_runtime_unverified', {
+            readiness: 'blocked', sync: 'blocked', takeover: 'disabled',
+            reason: 'kimi_runtime_unverified',
+          });
+        }
+      }
       let result;
       if (desired.shutdownReleasePending) {
         try {
@@ -544,6 +765,19 @@ export async function createNativeMenuController({
         reusedEndpoint = undefined;
       }
       const details = syncDetails(result);
+      await noteSyncResult(result, selection.availableModelIds.length);
+      if (compatibility.state === 'unverified') {
+        if (result.readiness === 'ready') {
+          runtimeVerified = true;
+          runtimeProbeFailed = false;
+        } else if (result.readiness === 'blocked'
+            && RUNTIME_PROBE_FAILURE_REASONS.has(result.syncReason)) {
+          runtimeProbeFailed = true;
+          return report('native_menu_kimi_runtime_unverified', {
+            ...details, ...missingDetails, reason: 'kimi_runtime_unverified',
+          });
+        }
+      }
       const pendingState = selection.missingModelIds.length
         ? 'native_menu_model_missing' : 'native_menu_sync_pending';
       const failedState = selection.missingModelIds.length
@@ -680,7 +914,7 @@ export async function createNativeMenuController({
       if (details.readiness === 'pending'
           && (result.syncReason === STALE_NATIVE_CATALOG
             || (result.sync === 'deferred_offline' && NATIVE_OFFLINE_SYNC_REASONS.has(result.syncReason)))
-          && Date.now() >= nativeSyncRetryAt
+          && (forceRetry || Date.now() >= nativeSyncRetryAt)
           && supervisor?.retryBundledNativeSync) {
         try {
           const retried = await supervisor.retryBundledNativeSync();
@@ -704,9 +938,130 @@ export async function createNativeMenuController({
           : details.readiness === 'blocked' ? failedState : pendingState;
       return report(state, { ...details, ...missingDetails });
     } catch (error) {
+      if (['native_menu_catalog_unavailable', 'native_menu_catalog_invalid',
+        'native_menu_catalog_row_invalid', 'native_menu_catalog_duplicate'].includes(error?.code)) {
+        visibleModelCount = null;
+      }
       if (rejectSelectionErrors && !selectionValidated) throw error;
       return report(safeCode(error?.code ?? error?.message, 'native_menu_sync_failed'));
     }
+  }
+
+  async function saveLocked(patch) {
+    if (closed || invalid || !adapter?.locked) throw fail('native_menu_settings_unavailable');
+    const previous = preference;
+    const next = { mode: patch.mode ?? previous.mode,
+      modelIds: followVisible ? [] : patch.modelIds ?? previous.modelIds };
+    if (!validPreference(next, followVisible)) throw fail('native_menu_model_ids_invalid');
+    const explicitNativeSelection = next.mode === 'native'
+      && (patch.mode === 'native' || Object.hasOwn(patch, 'modelIds'));
+    if (previous.shutdownReleasePending) {
+      if (next.mode === 'native') {
+        const explicitModelIds = Object.hasOwn(patch, 'modelIds');
+        if (explicitNativeSelection) {
+          routeRepairRetryRequested = true;
+          preparationRetryRequested = true;
+          routeRepairInvalid = false;
+          preparationInvalid = false;
+          runtimeProbeFailed = false;
+        }
+        const reconciling = reconcile({ ...next, managed: true, shutdownReleasePending: true }, {
+          allowMissing: !explicitModelIds,
+          rejectSelectionErrors: explicitModelIds,
+        });
+        return explicitNativeSelection
+          ? reconciling.finally(() => {
+            routeRepairRetryRequested = false;
+            preparationRetryRequested = false;
+          })
+          : reconciling;
+      }
+    }
+
+    if (next.mode === 'native') {
+      if (previous.releasePending) throw fail('native_menu_release_pending');
+      await compileSelection(adapter.readNativeMenuConnection(), next.modelIds);
+      await ensureCompanion();
+      await assertCanOwn();
+      const managedPreference = { ...next, managed: true };
+      await savePreference(file, managedPreference);
+      preference = managedPreference;
+      if (explicitNativeSelection) {
+        routeRepairRetryRequested = true;
+        preparationRetryRequested = true;
+        routeRepairInvalid = false;
+        preparationInvalid = false;
+        runtimeProbeFailed = false;
+      }
+      adapter.setNativeMenuMode(true);
+      const reconciling = reconcile();
+      return explicitNativeSelection
+        ? reconciling.finally(() => {
+          routeRepairRetryRequested = false;
+          preparationRetryRequested = false;
+        })
+        : reconciling;
+    }
+
+    if (previous.mode === 'native') {
+      if (!previous.releasePending) {
+        const releasing = { ...previous, releasePending: true };
+        if (next.mode === 'fixed') delete releasing.shutdownReleasePending;
+        await savePreference(file, releasing);
+        preference = releasing;
+      }
+      return reconcile();
+    }
+    await savePreference(file, next);
+    preference = next;
+    adapter.setNativeMenuMode(false);
+    return report('disabled');
+}
+
+  function readDiagnostics() {
+    return {
+      schemaVersion: 1,
+      generatedAt: new Date(now()).toISOString(),
+      mode: preference.mode,
+      ...diagnosticsSnapshot(),
+    };
+  }
+
+  async function resync() {
+    if (closed) throw fail('native_menu_settings_unavailable');
+    nativeSyncRetryAt = 0;
+    resumePendingUntil = 0;
+    runtimeProbeFailed = false;
+    if (preference.mode !== 'native' || !adapter?.locked) return read();
+    routeRepairRetryRequested = true;
+    preparationRetryRequested = true;
+    try {
+      return await reconcile(undefined, { forceRetry: true });
+    } finally {
+      routeRepairRetryRequested = false;
+      preparationRetryRequested = false;
+    }
+  }
+
+  async function restartBackend() {
+    if (closed) throw fail('native_menu_settings_unavailable');
+    if (!supervisor?.stopBundled) throw fail('native_menu_unavailable');
+    await stopRuntime();
+    if (preference.mode === 'native' && adapter?.locked) return reconcile();
+    return read();
+  }
+
+  async function restoreConnection() {
+    if (closed) throw fail('native_menu_settings_unavailable');
+    if (preference.mode !== 'native') return read();
+    return saveLocked({ mode: 'fixed' });
+  }
+
+  function runAction(action) {
+    if (action === 'resync') return serialize(() => resync());
+    if (action === 'restart-backend') return serialize(() => restartBackend());
+    if (action === 'restore-connection') return serialize(() => restoreConnection());
+    return Promise.reject(fail('native_menu_action_invalid'));
   }
 
   return {
@@ -736,76 +1091,12 @@ export async function createNativeMenuController({
       timer = setInterval(tick, reconcileIntervalMs);
       timer.unref?.();
     },
-    save(patch) {
-      return serialize(async () => {
-        if (closed || invalid || !adapter?.locked) throw fail('native_menu_settings_unavailable');
-        const previous = preference;
-        const next = { mode: patch.mode ?? previous.mode,
-          modelIds: followVisible ? [] : patch.modelIds ?? previous.modelIds };
-        if (!validPreference(next, followVisible)) throw fail('native_menu_model_ids_invalid');
-        const explicitNativeSelection = next.mode === 'native'
-          && (patch.mode === 'native' || Object.hasOwn(patch, 'modelIds'));
-        if (previous.shutdownReleasePending) {
-          if (next.mode === 'native') {
-            const explicitModelIds = Object.hasOwn(patch, 'modelIds');
-            if (explicitNativeSelection) {
-              routeRepairRetryRequested = true;
-              preparationRetryRequested = true;
-              routeRepairInvalid = false;
-              preparationInvalid = false;
-            }
-            const reconciling = reconcile({ ...next, managed: true, shutdownReleasePending: true }, {
-              allowMissing: !explicitModelIds,
-              rejectSelectionErrors: explicitModelIds,
-            });
-            return explicitNativeSelection
-              ? reconciling.finally(() => {
-                routeRepairRetryRequested = false;
-                preparationRetryRequested = false;
-              })
-              : reconciling;
-          }
-        }
-
-        if (next.mode === 'native') {
-          if (previous.releasePending) throw fail('native_menu_release_pending');
-          await compileSelection(adapter.readNativeMenuConnection(), next.modelIds);
-          await ensureCompanion();
-          await assertCanOwn();
-          const managedPreference = { ...next, managed: true };
-          await savePreference(file, managedPreference);
-          preference = managedPreference;
-          if (explicitNativeSelection) {
-            routeRepairRetryRequested = true;
-            preparationRetryRequested = true;
-            routeRepairInvalid = false;
-            preparationInvalid = false;
-          }
-          adapter.setNativeMenuMode(true);
-          const reconciling = reconcile();
-          return explicitNativeSelection
-            ? reconciling.finally(() => {
-              routeRepairRetryRequested = false;
-              preparationRetryRequested = false;
-            })
-            : reconciling;
-        }
-
-        if (previous.mode === 'native') {
-          if (!previous.releasePending) {
-            const releasing = { ...previous, releasePending: true };
-            if (next.mode === 'fixed') delete releasing.shutdownReleasePending;
-            await savePreference(file, releasing);
-            preference = releasing;
-          }
-          return reconcile();
-        }
-        await savePreference(file, next);
-        preference = next;
-        adapter.setNativeMenuMode(false);
-        return report('disabled');
-      });
-    },
+    readDiagnostics,
+    resync() { return serialize(() => resync()); },
+    restartBackend() { return serialize(() => restartBackend()); },
+    restoreConnection() { return serialize(() => restoreConnection()); },
+    runAction,
+    save(patch) { return serialize(() => saveLocked(patch)); },
     async stop() {
       closed = true;
       clearInterval(timer);

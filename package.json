@@ -1,6 +1,6 @@
 {
   "name": "magpie-kimiwork-plus-preview",
-  "version": "0.1.8-native-menu.17",
+  "version": "0.1.8-native-menu.18",
   "description": "Kimi desktop Work as a Magpie agent, using the models configured in Magpie",
   "type": "module",
   "main": "./index.mjs",
@@ -9,6 +9,8 @@
     "kimi-desktop.agent.js",
     "index.mjs",
     "adapter.mjs",
+    "kimi-compatibility.mjs",
+    "plugin-conflict.mjs",
     "agent-routing.mjs",
     "agent-profiles.mjs",
     "role-plugin-state.mjs",

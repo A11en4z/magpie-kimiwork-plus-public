@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { nativeCatalogHasStaleModels } from './native-menu-companion.mjs';
+import { managedModelsOf, nativeCatalogHasStaleModels } from './native-menu-companion.mjs';
 
 export const NATIVE_MENU_SUPERVISOR_STATE_FILE = 'native-menu-supervisor.json';
 export const NATIVE_MENU_SUPERVISOR_LOCK_FILE = 'native-menu-supervisor.lock';
@@ -3249,8 +3249,9 @@ export function createNativeMenuSupervisor({
       }
       const deferred = autoSync.state === 'deferred_offline' && autoSync.reason === 'kimi_not_running';
       const connections = before.connections?.active;
+      const managedModels = managedModelsOf(before);
       const stale = autoSync.state === 'synced' && autoSync.pending !== true
-        && nativeCatalogHasStaleModels(integration, gateway?.modelCount)
+        && nativeCatalogHasStaleModels(integration, managedModels)
         && gateway.state === 'running' && loopbackGatewayURL(gateway.url)
         && gateway.url === integration.readback.url
         && integration.autoTakeover?.enabled === true

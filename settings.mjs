@@ -58,12 +58,25 @@ const SAVE_ERRORS = new Map([
   ['native_menu_supervisor_process_unavailable', 503],
   ['native_menu_supervisor_recovering', 503],
   ['native_menu_supervisor_restart_required', 503],
+  ['native_menu_plugin_conflict', 409],
+  ['native_menu_kimi_incompatible', 409],
+  ['native_menu_kimi_runtime_unverified', 409],
+  ['native_menu_action_invalid', 400],
 ]);
 const OPTION_FIELDS = ['primaryReasoningEffort', 'secondaryReasoningEffort', 'primaryContextTokens', 'secondaryContextTokens'];
 const OPTION_STATUSES = new Set(['not_configured', 'pending', 'applied', 'context_unavailable', 'unavailable']);
 const NATIVE_MENU_MODES = new Set(['fixed', 'native']);
 const NATIVE_MENU_STATUS_FIELDS = ['state', 'readiness', 'sync', 'takeover', 'routeRepairState'];
 const NATIVE_MENU_BOOLEAN_FIELDS = ['automatic', 'restartRequired', 'routeRepairBlocked'];
+const NATIVE_REASON_CODES = new Set([
+  'foreign_model', 'foreign_provider', 'native_catalog_stale_models', 'native_readback_unverified',
+  'kimi_runtime_unverified', 'kimi_runtime_version_unsupported',
+  'kimi_version_unverified', 'kimi_version_unavailable',
+]);
+const COMPATIBILITY_STATES = new Set(['supported', 'unverified', 'verified_runtime', 'incompatible']);
+const CONSISTENCY_STATES = new Set(['consistent', 'mismatch', 'unknown']);
+const DIAGNOSTIC_VERSION = /^[0-9A-Za-z._+-]{0,80}$/;
+const DIAGNOSTIC_BACKEND_STATE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_NATIVE_MENU_MODELS = 500;
 const MAX_MODEL_ID_LENGTH = 1024;
 const validNativeModelId = id => typeof id === 'string' && id.length > 0
@@ -75,6 +88,54 @@ class RequestError extends Error {
 
 function safeCode(value) {
   return typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : '';
+}
+
+function sanitizeDiagnosticText(value, max = 120) {
+  return typeof value === 'string' && value.length <= max && !/[\x00-\x1f]/.test(value) ? value : '';
+}
+
+function nativeMenuDiagnosticsView(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_settings_state');
+  const gateway = value.gateway, desktop = value.desktop, backend = value.backend;
+  const compatibility = value.compatibility, conflict = value.conflict;
+  if (!gateway || typeof gateway !== 'object' || typeof gateway.connected !== 'boolean'
+      || typeof gateway.catalog !== 'boolean') throw new Error('invalid_settings_state');
+  if (!desktop || typeof desktop !== 'object' || typeof desktop.running !== 'boolean'
+      || typeof desktop.version !== 'string' || !DIAGNOSTIC_VERSION.test(desktop.version)
+      || typeof desktop.runtimeVersion !== 'string' || !DIAGNOSTIC_VERSION.test(desktop.runtimeVersion)) {
+    throw new Error('invalid_settings_state');
+  }
+  if (!backend || typeof backend !== 'object' || !DIAGNOSTIC_BACKEND_STATE.test(backend.state || '')
+      || typeof backend.running !== 'boolean' || typeof backend.version !== 'string'
+      || !DIAGNOSTIC_VERSION.test(backend.version)) throw new Error('invalid_settings_state');
+  if (!compatibility || typeof compatibility !== 'object' || !COMPATIBILITY_STATES.has(compatibility.state)
+      || (typeof compatibility.reason !== 'string')
+      || (!NATIVE_REASON_CODES.has(compatibility.reason) && compatibility.reason !== '')) {
+    throw new Error('invalid_settings_state');
+  }
+  if (!conflict || typeof conflict !== 'object' || typeof conflict.detected !== 'boolean'
+      || typeof conflict.plugin !== 'string' || conflict.plugin.length > 120
+      || /[\x00-\x1f]/.test(conflict.plugin)) throw new Error('invalid_settings_state');
+  const nullableCount = value.visibleModels === null || (Number.isSafeInteger(value.visibleModels) && value.visibleModels >= 0);
+  const nullableImported = value.importedModels === null || (Number.isSafeInteger(value.importedModels) && value.importedModels >= 0);
+  const nullableTime = field => field === null || (Number.isSafeInteger(field) && field > 0);
+  if (!nullableCount || !nullableImported || !CONSISTENCY_STATES.has(value.consistency)
+      || !nullableTime(value.lastSyncAt) || !nullableTime(value.checkedAt)) {
+    throw new Error('invalid_settings_state');
+  }
+  return {
+    gateway: { connected: gateway.connected, catalog: gateway.catalog },
+    desktop: { running: desktop.running, version: desktop.version, runtimeVersion: desktop.runtimeVersion },
+    backend: { state: backend.state, running: backend.running, version: backend.version },
+    compatibility: { state: compatibility.state, reason: compatibility.reason || '' },
+    conflict: { detected: conflict.detected, plugin: conflict.plugin },
+    visibleModels: value.visibleModels,
+    importedModels: value.importedModels,
+    consistency: value.consistency,
+    lastSyncAt: value.lastSyncAt,
+    checkedAt: value.checkedAt,
+    reason: NATIVE_REASON_CODES.has(value.reason) ? value.reason : '',
+  };
 }
 
 function nativeMenuView(value) {
@@ -91,6 +152,15 @@ function nativeMenuView(value) {
     throw new Error('invalid_settings_state');
   }
   const status = { state: safeCode(value.status.state) };
+  if (NATIVE_REASON_CODES.has(value.status.reason)) status.reason = value.status.reason;
+  if (Number.isSafeInteger(value.status.importedCount) && value.status.importedCount >= 0) {
+    status.importedCount = value.status.importedCount;
+  }
+  if (Array.isArray(value.status.missingModelIds)) {
+    const missing = value.status.missingModelIds;
+    if (missing.length <= MAX_NATIVE_MENU_MODELS && missing.every(id => validNativeModelId(id))
+        && new Set(missing).size === missing.length) status.missingModelIds = [...missing];
+  }
   for (const field of NATIVE_MENU_STATUS_FIELDS.slice(1)) {
     if (safeCode(value.status[field])) status[field] = safeCode(value.status[field]);
   }
@@ -104,6 +174,8 @@ function nativeMenuView(value) {
       ...(value.requested.followVisible === true ? { followVisible: true } : {}),
     },
     status,
+    ...(value.diagnostics !== undefined
+      ? { diagnostics: nativeMenuDiagnosticsView(value.diagnostics) } : {}),
   };
 }
 
@@ -206,6 +278,8 @@ export async function startSettingsServer({
   saveSettings,
   readNativeMenu,
   saveNativeMenu,
+  readDiagnostics,
+  runNativeAction,
 } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('settings_invalid_port');
   if (typeof readSettings !== 'function' || typeof saveSettings !== 'function') {
@@ -214,6 +288,8 @@ export async function startSettingsServer({
   if (readNativeMenu !== undefined && typeof readNativeMenu !== 'function') throw new Error('settings_callbacks_invalid');
   if (saveNativeMenu !== undefined && typeof saveNativeMenu !== 'function') throw new Error('settings_callbacks_invalid');
   if ((readNativeMenu === undefined) !== (saveNativeMenu === undefined)) throw new Error('settings_callbacks_invalid');
+  if (readDiagnostics !== undefined && typeof readDiagnostics !== 'function') throw new Error('settings_callbacks_invalid');
+  if (runNativeAction !== undefined && typeof runNativeAction !== 'function') throw new Error('settings_callbacks_invalid');
   let template;
   try { template = await readFile(new URL('./settings.html', import.meta.url), 'utf8'); }
   catch { throw new Error('settings_page_unavailable'); }
@@ -264,11 +340,59 @@ export async function startSettingsServer({
       } catch { send(400, { error: 'invalid_ui_origin' }); }
       return;
     }
-    if (url.pathname !== '/api/settings') { send(404, { error: 'not_found' }); return; }
+    const api = url.pathname === '/api/settings' ? 'settings'
+      : url.pathname === '/api/diagnostics' ? 'diagnostics'
+        : url.pathname === '/api/native-menu/action' ? 'action' : '';
+    if (!api) { send(404, { error: 'not_found' }); return; }
     if (req.method === 'OPTIONS') { send(204, undefined, { cors: true }); return; }
     const got = Buffer.from(String(req.headers[TOKEN_HEADER] || ''));
     if (got.length !== expectedToken.length || !timingSafeEqual(got, expectedToken)) {
       send(403, { error: 'invalid_session' }, { cors: true }); return;
+    }
+    if (api === 'diagnostics') {
+      if (req.method !== 'GET') {
+        send(405, { error: 'method_not_allowed' }, { cors: true, extra: { allow: 'GET, OPTIONS' } }); return;
+      }
+      if (!readDiagnostics) { send(503, { error: 'native_menu_unavailable' }, { cors: true }); return; }
+      try {
+        const diagnostics = await readDiagnostics();
+        if (!diagnostics || typeof diagnostics !== 'object' || Array.isArray(diagnostics)) {
+          send(503, { error: 'diagnostics_unavailable' }, { cors: true }); return;
+        }
+        send(200, diagnostics, { cors: true });
+      } catch { send(503, { error: 'diagnostics_unavailable' }, { cors: true }); }
+      return;
+    }
+    if (api === 'action') {
+      if (req.method !== 'POST') {
+        send(405, { error: 'method_not_allowed' }, { cors: true, extra: { allow: 'POST, OPTIONS' } }); return;
+      }
+      if (!runNativeAction) { send(503, { error: 'native_menu_unavailable' }, { cors: true }); return; }
+      let action;
+      try {
+        if (!/^application\/json(?:\s*;|\s*$)/i.test(req.headers['content-type'] || '')) {
+          throw new RequestError('unsupported_media_type', 415);
+        }
+        const body = await readBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)
+            || Object.keys(body).length !== 1 || typeof body.action !== 'string'
+            || !['resync', 'restart-backend', 'restore-connection'].includes(body.action)) {
+          throw new RequestError('invalid_request');
+        }
+        action = body.action;
+      } catch (error) {
+        const code = error instanceof RequestError ? error.code : 'invalid_request';
+        send(error instanceof RequestError ? error.status : 400, { error: code }, { cors: true }); return;
+      }
+      try {
+        const nativeMenu = await runNativeAction(action);
+        const state = await readSettings();
+        send(200, settingsView(state, nativeMenu), { cors: true });
+      } catch (error) {
+        const code = SAVE_ERRORS.has(error?.code) ? error.code : 'native_menu_action_failed';
+        send(SAVE_ERRORS.get(code) || 500, { error: code }, { cors: true });
+      }
+      return;
     }
     if (req.method === 'GET') {
       try {

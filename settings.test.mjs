@@ -36,6 +36,8 @@ async function fixture(callbacks = {}) {
     }),
     readNativeMenu: callbacks.readNativeMenu,
     saveNativeMenu: callbacks.saveNativeMenu,
+    readDiagnostics: callbacks.readDiagnostics,
+    runNativeAction: callbacks.runNativeAction,
   });
   const raw = (method, path, headers = {}, body) => new Promise((resolve, reject) => {
     const req = request({ hostname: '127.0.0.1', port, method, path, headers: {
@@ -298,4 +300,56 @@ test('the launcher awaits options and uses the service proxy, with local fallbac
   expect(remote.message).toContain('未获得设置服务地址');
   expect(new URL((await boot(undefined, 'localhost')).destination).port).toBe('3491');
   expect((await boot({ service: 'javascript:alert(1)' }, 'magpie.example')).destination).toBe('');
+});
+
+
+test('diagnostics and native-menu recovery actions require the page token and project safe fields', async () => {
+  let requested = { mode: 'native', modelIds: ['group/cursor'] };
+  const actions = [];
+  const diagnostics = {
+    gateway: { connected: true, catalog: true },
+    desktop: { running: true, version: '3.2.33.50', runtimeVersion: '1.0.22' },
+    backend: { state: 'running', running: true, version: '1.1.24' },
+    compatibility: { state: 'supported', reason: '' },
+    conflict: { detected: false, plugin: '' },
+    visibleModels: 2, importedModels: 2, consistency: 'consistent',
+    lastSyncAt: 1700000000000, checkedAt: 1700000001000, reason: '',
+  };
+  const current = () => ({
+    requested,
+    status: { state: 'ready', readiness: 'ready', sync: 'synced', takeover: 'managed',
+      automatic: true, importedCount: 2, missingModelIds: ['group/missing'], internal: 'hidden' },
+    diagnostics,
+  });
+  const f = await fixture({
+    readNativeMenu: current,
+    saveNativeMenu() { return current(); },
+    readDiagnostics: () => ({ schemaVersion: 1, generatedAt: '2026-12-16T00:00:00.000Z', mode: 'native', ...diagnostics }),
+    runNativeAction: async action => {
+      actions.push(action);
+      if (action === 'restore-connection') requested = { mode: 'fixed', modelIds: ['group/cursor'] };
+      return current();
+    },
+  });
+  try {
+    const headers = { ...f.auth, 'content-type': 'application/json' };
+    expect((await f.raw('GET', '/api/diagnostics', {})).status).toBe(403);
+    const exported = await f.raw('GET', '/api/diagnostics', f.auth);
+    expect(exported.status).toBe(200);
+    expect(exported.json()).toEqual({
+      schemaVersion: 1, generatedAt: '2026-12-16T00:00:00.000Z', mode: 'native', ...diagnostics,
+    });
+    const resynced = await f.raw('POST', '/api/native-menu/action', headers, { action: 'resync' });
+    expect(resynced.status).toBe(200);
+    expect(resynced.json().nativeMenu.status.missingModelIds).toEqual(['group/missing']);
+    expect(resynced.json().nativeMenu.status.internal).toBeUndefined();
+    expect(resynced.json().nativeMenu.diagnostics).toEqual(diagnostics);
+    const restored = await f.raw('POST', '/api/native-menu/action', headers, { action: 'restore-connection' });
+    expect(restored.status).toBe(200);
+    expect(restored.json().nativeMenu.requested.mode).toBe('fixed');
+    expect((await f.raw('POST', '/api/native-menu/action', headers, { action: 'unknown' })).status).toBe(400);
+    expect((await f.raw('POST', '/api/native-menu/action', headers, { action: 'resync', extra: 1 })).status).toBe(400);
+    expect((await f.raw('GET', '/api/native-menu/action', f.auth)).status).toBe(405);
+    expect(actions).toEqual(['resync', 'restore-connection']);
+  } finally { await f.service.stop(); }
 });

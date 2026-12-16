@@ -145,7 +145,7 @@ export function compileNativeMenuModels(catalog, modelIds) {
     rows.set(row.id, row);
   }
 
-  return modelIds.map(upstreamModelId => {
+  const compiled = modelIds.map(upstreamModelId => {
     if (!rows.has(upstreamModelId)) {
       throw error('native_menu_model_missing', { modelId: upstreamModelId });
     }
@@ -153,4 +153,25 @@ export function compileNativeMenuModels(catalog, modelIds) {
     const id = NATIVE_ID_PREFIX + digest;
     return compileRow(rows.get(upstreamModelId), id);
   });
+  return disambiguateNames(compiled);
+}
+
+function sourceSuffix(upstreamModelId) {
+  const slash = upstreamModelId.indexOf('/');
+  const prefix = slash > 0 ? upstreamModelId.slice(0, slash) : '';
+  return prefix === 'group' ? '路由组' : prefix || upstreamModelId;
+}
+
+function disambiguateNames(rows) {
+  const counts = new Map();
+  for (const row of rows) counts.set(row.name, (counts.get(row.name) || 0) + 1);
+  for (const row of rows) {
+    if (counts.get(row.name) > 1) row.name = row.name + ' [' + sourceSuffix(row.upstreamModelId) + ']';
+  }
+  const after = new Map();
+  for (const row of rows) after.set(row.name, (after.get(row.name) || 0) + 1);
+  for (const row of rows) {
+    if (after.get(row.name) > 1) row.name = row.name + ' (' + row.upstreamModelId + ')';
+  }
+  return rows;
 }

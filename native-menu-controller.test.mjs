@@ -128,6 +128,12 @@ test('handoff adopts the running workspace before reading a transient Magpie con
     expect(calls.filter(call => ['mark-stop', 'release', 'stop'].includes(call)))
       .toEqual(['mark-stop', 'release', 'stop']);
     expect(controller.read().status.state).toBe('native_menu_catalog_empty');
+    calls.length = 0;
+    visible = [model];
+    const resumeDeadline = Date.now() + 2000;
+    while (!calls.includes('sync') && Date.now() < resumeDeadline) await Bun.sleep(10);
+    expect(calls).toContain('sync');
+    expect(calls).not.toContain('release');
   } finally {
     await controller.stop();
     await fs.rm(stateDir, { recursive: true, force: true });
@@ -1026,4 +1032,249 @@ test('saving fixed during shutdown recovery produces resumable release cleanup',
       await restarted.stop();
     }
   }, { existing: previous });
+});
+
+
+async function waitForStatus(controller, state, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (controller.read().status.state === state) return;
+    await Bun.sleep(10);
+  }
+  expect(controller.read().status.state).toBe(state);
+}
+
+test('diagnostics report versions, counts, consistency and the last confirmed sync', async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-menu-diag-'));
+  const model = 'group/deepseek';
+  let syncCalls = 0, stopCalls = 0, mode = null;
+  const companion = {
+    async assertCanOwn() {},
+    async sync() {
+      syncCalls++;
+      return { readiness: 'ready', sync: 'synced', importedCount: 1, changed: syncCalls === 1 };
+    },
+    async release() { return { released: true }; },
+  };
+  const supervisor = {
+    async ensureStarted() { return { state: 'native_menu_supervisor_ready' }; },
+    status() { return { state: 'native_menu_supervisor_ready', endpoint: { version: '1.1.24', buildId: '1.1.24-9d83201' } }; },
+    async stopBundled() { stopCalls++; return { stopped: true }; },
+  };
+  const adapter = {
+    locked: true,
+    readNativeMenuConnection: () => ({ enabled: true }),
+    readNativeMenuCatalog: async () => ({ data: [{ id: model, context_window: 64000 }] }),
+    applyNativeMenu: async ({ modelIds }) => ({ ready: true, endpoint: 'http://127.0.0.1:3457/v1', modelIds }),
+    setNativeMenuMode(value) { mode = value; },
+    nativeMenuEnvironment: () => ({ desktopRunning: true, desktopVersion: '3.2.33.50', runtimeVersion: '1.0.22' }),
+    pluginConflict: () => ({ conflict: false, plugins: [] }),
+  };
+  const controller = await createNativeMenuController({
+    stateDir, companion, supervisor, followVisible: true, reconcileIntervalMs: 20,
+  });
+  try {
+    controller.attach(adapter);
+    await waitForStatus(controller, 'ready');
+    const first = controller.read();
+    expect(first.diagnostics.gateway).toEqual({ connected: true, catalog: true });
+    expect(first.diagnostics.desktop).toEqual({
+      running: true, version: '3.2.33.50', runtimeVersion: '1.0.22',
+    });
+    expect(first.diagnostics.backend).toEqual({
+      state: 'running', running: true, version: '1.1.24',
+    });
+    expect(first.diagnostics.compatibility).toEqual({ state: 'supported', reason: '' });
+    expect(first.diagnostics.visibleModels).toBe(1);
+    expect(first.diagnostics.importedModels).toBe(1);
+    expect(first.diagnostics.consistency).toBe('consistent');
+    expect(first.diagnostics.lastSyncAt).toBeGreaterThan(0);
+    expect(first.diagnostics.conflict).toEqual({ detected: false, plugin: '' });
+    const syncedAt = first.diagnostics.lastSyncAt;
+    await Bun.sleep(60);
+    expect(controller.read().diagnostics.lastSyncAt).toBe(syncedAt);
+
+    const exported = controller.readDiagnostics();
+    expect(exported.schemaVersion).toBe(1);
+    expect(exported.mode).toBe('native');
+    expect(exported.desktop.version).toBe('3.2.33.50');
+    expect(JSON.stringify(exported)).not.toContain('fixture-secret');
+
+    const restarted = await controller.restartBackend();
+    expect(restarted.status.state).toBe('ready');
+    expect(stopCalls).toBe(1);
+    expect(syncCalls).toBeGreaterThanOrEqual(2);
+
+    const restored = await controller.restoreConnection();
+    expect(restored.requested.mode).toBe('fixed');
+    expect(restored.status.state).toBe('disabled');
+    expect(mode).toBe(false);
+
+    const reloaded = await createNativeMenuController({ stateDir, followVisible: true });
+    expect(reloaded.read().requested.mode).toBe('fixed');
+    expect(reloaded.read().diagnostics.lastSyncAt).toBe(syncedAt);
+  } finally {
+    await controller.stop();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('plugin conflicts and incompatible or unverified Kimi versions pause directory writes', async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-menu-compat-'));
+  const model = 'group/deepseek';
+  let syncCalls = 0, conflict = false, version = '3.2.33', runtimeVersion = '2.0.0', forwardingReady = false;
+  let result = { readiness: 'blocked', sync: 'failed', syncReason: 'foreign_model' };
+  const companion = {
+    async assertCanOwn() {},
+    async sync() { syncCalls++; return result; },
+    async release() { return { released: true }; },
+  };
+  const supervisor = {
+    async ensureStarted() { return { state: 'native_menu_supervisor_ready' }; },
+    status() { return { state: 'native_menu_supervisor_ready', endpoint: { version: '1.1.24' } }; },
+    async stopBundled() { return { stopped: true }; },
+  };
+  const adapter = {
+    locked: true,
+    readNativeMenuConnection: () => ({ enabled: true }),
+    readNativeMenuCatalog: async () => ({ data: [{ id: model, context_window: 64000 }] }),
+    applyNativeMenu: async ({ modelIds }) => ({ ready: true, endpoint: 'http://127.0.0.1:3457/v1', modelIds }),
+    setNativeMenuMode() {},
+    nativeMenuEnvironment: () => ({ desktopRunning: true, desktopVersion: version, runtimeVersion }),
+    verifyNativeMenuForwarding: async () => ({ ready: forwardingReady }),
+    pluginConflict: () => conflict
+      ? { conflict: true, plugins: [{ name: '@magpie-community/kimi-desktop' }] }
+      : { conflict: false, plugins: [] },
+  };
+  const controller = await createNativeMenuController({
+    stateDir, companion, supervisor, followVisible: true, reconcileIntervalMs: 20,
+  });
+  try {
+    controller.attach(adapter);
+    await waitForStatus(controller, 'native_menu_kimi_incompatible');
+    expect(syncCalls).toBe(0);
+    expect(controller.read().diagnostics.compatibility).toEqual({
+      state: 'incompatible', reason: 'kimi_runtime_version_unsupported',
+    });
+
+    runtimeVersion = '1.0.22';
+    version = '3.2.40';
+    await waitForStatus(controller, 'native_menu_kimi_runtime_unverified');
+    expect(syncCalls).toBe(0);
+    await Bun.sleep(80);
+    expect(syncCalls).toBe(0);
+
+    forwardingReady = true;
+    await controller.resync();
+    expect(controller.read().status.state).toBe('native_menu_kimi_runtime_unverified');
+    expect(syncCalls).toBe(1);
+    const callsAfterProbe = syncCalls;
+    await Bun.sleep(80);
+    expect(syncCalls).toBe(callsAfterProbe);
+
+    result = { readiness: 'ready', sync: 'synced', importedCount: 1 };
+    const resynced = await controller.resync();
+    expect(resynced.status.state).toBe('ready');
+    expect(resynced.diagnostics.compatibility.state).toBe('verified_runtime');
+    expect(resynced.diagnostics.consistency).toBe('consistent');
+
+    conflict = true;
+    await waitForStatus(controller, 'native_menu_plugin_conflict');
+    const callsAfterConflict = syncCalls;
+    await Bun.sleep(80);
+    expect(syncCalls).toBe(callsAfterConflict);
+    expect(controller.read().diagnostics.conflict).toEqual({
+      detected: true, plugin: '@magpie-community/kimi-desktop',
+    });
+    const reloaded = await createNativeMenuController({ stateDir, followVisible: true });
+    expect(reloaded.read().requested.mode).toBe('native');
+    expect(reloaded.read().status.state).toBe('native_menu_sync_pending');
+  } finally {
+    await controller.stop();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('fixed mode releases residual owned rows once through the bundled runtime', async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-menu-residue-'));
+  await fs.writeFile(path.join(stateDir, 'native-menu.json'), JSON.stringify({ mode: 'fixed', modelIds: [] }));
+  await fs.writeFile(path.join(stateDir, 'native-menu-companion.json'), '{}');
+  let releases = 0, stops = 0, starts = 0;
+  const companion = {
+    async assertCanOwn() {},
+    async sync() { throw new Error('unexpected sync'); },
+    async release() { releases++; return { released: true }; },
+  };
+  const supervisor = {
+    async ensureStarted() { starts++; return { state: 'native_menu_supervisor_ready' }; },
+    status() { return { state: 'native_menu_supervisor_stopped' }; },
+    async stopBundled() { stops++; return { stopped: true }; },
+  };
+  const controller = await createNativeMenuController({
+    stateDir, companion, supervisor, followVisible: true, reconcileIntervalMs: 20,
+  });
+  try {
+    controller.attach({ locked: true, readNativeMenuConnection: () => ({ enabled: false }), setNativeMenuMode() {} });
+    const deadline = Date.now() + 3000;
+    while (releases === 0 && Date.now() < deadline) await Bun.sleep(10);
+    expect(releases).toBe(1);
+    expect(starts).toBe(1);
+    expect(stops).toBe(1);
+    await Bun.sleep(80);
+    expect(releases).toBe(1);
+    expect(controller.read().requested.mode).toBe('fixed');
+  } finally {
+    await controller.stop();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+
+test('a failed background stop keeps runtime ownership and retries the stop in fixed mode', async () => {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'magpie-menu-stop-retry-'));
+  const ownershipFile = path.join(stateDir, 'native-menu-companion.json');
+  await fs.writeFile(ownershipFile, '{}');
+  await fs.writeFile(path.join(stateDir, 'native-menu.json'), JSON.stringify({ mode: 'fixed', modelIds: [] }));
+  let clock = 1000, starts = 0, releases = 0, stops = 0;
+  const companion = {
+    async release() {
+      releases++;
+      await fs.rm(ownershipFile, { force: true });
+      return { released: true };
+    },
+  };
+  const supervisor = {
+    async ensureStarted() { starts++; return { state: 'native_menu_supervisor_ready' }; },
+    status() { return { state: 'native_menu_supervisor_ready' }; },
+    async stopBundled() { stops++; return { stopped: stops > 1 }; },
+  };
+  const controller = await createNativeMenuController({
+    stateDir, companion, supervisor, followVisible: true, reconcileIntervalMs: 20,
+    now: () => clock,
+  });
+  try {
+    controller.attach({
+      locked: true, readNativeMenuConnection: () => ({ enabled: false }), setNativeMenuMode() {},
+    });
+    const firstDeadline = Date.now() + 3000;
+    while (stops === 0 && Date.now() < firstDeadline) await Bun.sleep(10);
+    expect(starts).toBe(1);
+    expect(releases).toBe(1);
+    expect(stops).toBe(1);
+    expect(controller.read().requested.mode).toBe('fixed');
+    await Bun.sleep(60);
+    expect(stops).toBe(1);
+
+    clock += 31000;
+    const secondDeadline = Date.now() + 3000;
+    while (stops < 2 && Date.now() < secondDeadline) await Bun.sleep(10);
+    expect(starts).toBe(1);
+    expect(releases).toBe(1);
+    expect(stops).toBe(2);
+    await Bun.sleep(60);
+    expect(stops).toBe(2);
+  } finally {
+    await controller.stop();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
 });

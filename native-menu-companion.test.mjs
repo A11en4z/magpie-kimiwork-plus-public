@@ -624,6 +624,36 @@ test('managed sync re-posts when the daemon keeps no sync evidence', async () =>
   }
 });
 
+test('an idle daemon must prove the full active route and alias set before skipping a write', async () => {
+  const f = await fixture({ autoSync: { state: 'synced', pending: false } });
+  try {
+    const input = { baseURL: 'http://127.0.0.1:3456/v1', apiKey: API_SECRET,
+      managed: true, models: [model('openai/gpt-5')] };
+    const client = f.companion();
+    await client.sync(input);
+    const previous = f.daemon.workspacePosts;
+    const original = f.daemon.stateDocument.bind(f.daemon);
+    const url = 'http://127.0.0.1:5678/v1';
+    f.daemon.stateDocument = () => ({ ...original(), gateway: { state: 'running', url } });
+    const integration = {
+      state: 'ready', imported: true, applied: true, credentialRef: 'fixture',
+      aliases: { [f.daemon.config.models[0].id]: 'visible' },
+      readback: { active: true, accountVerified: true, profilePresent: true, configPresent: true,
+        storePresent: true, credentialRef: 'fixture', models: 1, aliases: ['visible'], url },
+    };
+    f.daemon.setNative({ autoSync: { state: 'idle', pending: false }, integration });
+    const verified = await client.sync(input);
+    assert.equal(verified.readiness, 'ready');
+    assert.equal(verified.importedCount, 1);
+    assert.equal(f.daemon.workspacePosts, previous);
+    for (const patch of [{ aliases: ['different'] }, { accountVerified: false },
+      { credentialRef: 'unrelated' }, { url: 'http://127.0.0.1:9999/v1' }]) {
+      f.daemon.setNative({ integration: { ...integration, readback: { ...integration.readback, ...patch } } });
+      assert.notEqual((await client.readStatus()).readiness, 'ready');
+    }
+  } finally { await f.cleanup(); }
+});
+
 test('managed sync reads saved rows even when active rows differ or are stale', async () => {
   const f = await fixture({
     config: {
@@ -990,7 +1020,7 @@ test('managed release disables takeover before cleanup and leaves a disabled bas
   }
 });
 
-test('a synced subset is pending while Kimi still holds aliases removed from Magpie', async () => {
+test('readback verifies only managed models and ignores other Kimi account models', async () => {
   const f = await fixture();
   try {
     const client = f.companion();
@@ -1001,28 +1031,63 @@ test('a synced subset is pending while Kimi still holds aliases removed from Mag
       managed: true,
     };
     await client.enableManagedWorkspace(input);
+    const ownedModelID = f.daemon.config.models[0].id;
+    assert.equal(f.daemon.config.models[0].connectionId, NATIVE_MENU_CONNECTION_ID);
+    const original = f.daemon.stateDocument.bind(f.daemon);
+    const readbackURL = 'http://127.0.0.1:5678/v1';
+    f.daemon.stateDocument = () => ({ ...original(), gateway: { state: 'running', url: readbackURL } });
     const integration = {
-      state: 'ready',
-      applied: true,
-      aliases: { 'openai/gpt-5': 'visible-alias' },
+      state: 'ready', imported: true, applied: true, credentialRef: 'fixture',
+      aliases: { [ownedModelID]: 'visible-alias' },
     };
-    const readback = { active: true, accountVerified: true };
+    const readback = {
+      active: true, accountVerified: true, profilePresent: true, configPresent: true,
+      storePresent: true, credentialRef: 'fixture', url: readbackURL,
+    };
     f.daemon.setNative({
       autoSync: { state: 'synced', pending: false },
       integration: { ...integration, readback: {
-        ...readback, models: 2, aliases: ['visible-alias', 'hidden-alias'],
+        ...readback, models: 2, aliases: ['account-alias', 'visible-alias'],
       } },
     });
-    const pending = await client.sync(input);
-    assert.equal(pending.readiness, 'pending');
-    assert.equal(pending.syncReason, 'native_catalog_stale_models');
-
-    f.daemon.setNative({ integration: { ...integration, readback: {
-      ...readback, models: 1, aliases: ['visible-alias'],
-    } } });
     const ready = await client.sync(input);
     assert.equal(ready.readiness, 'ready');
     assert.equal(ready.syncReason, '');
+    assert.equal(ready.importedCount, 1);
+
+    // A missing managed alias is stale even while unrelated account models exist.
+    f.daemon.setNative({ integration: { ...integration, readback: {
+      ...readback, models: 2, aliases: ['account-alias', 'other-account-alias'],
+    } } });
+    const pending = await client.sync(input);
+    assert.equal(pending.readiness, 'pending');
+    assert.equal(pending.syncReason, 'native_catalog_stale_models');
+    assert.equal(pending.importedCount, 0);
+
+    for (const state of [
+      { models: 0, aliases: [] },
+      { models: 1, aliases: ['account-alias'] },
+    ]) {
+      f.daemon.setNative({ integration: { ...integration, readback: { ...readback, ...state } } });
+      const drift = await client.sync(input);
+      assert.equal(drift.readiness, 'pending');
+      assert.equal(drift.syncReason, 'native_catalog_stale_models');
+    }
+
+    f.daemon.setNative({ integration: { ...integration, readback: {
+      ...readback, accountVerified: false, models: 2, aliases: ['account-alias', 'visible-alias'],
+    } } });
+    const blocked = await client.sync(input);
+    assert.equal(blocked.readiness, 'blocked');
+    assert.equal(blocked.syncReason, 'native_readback_unverified');
+
+    f.daemon.setNative({ integration: { ...integration, readback: {
+      ...readback, models: 2, aliases: ['account-alias', 'visible-alias'],
+    } } });
+    const final = await client.sync(input);
+    assert.equal(final.readiness, 'ready');
+    assert.equal(final.syncReason, '');
+    assert.equal(final.importedCount, 1);
   } finally {
     await f.cleanup();
   }

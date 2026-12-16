@@ -28,6 +28,9 @@ function syncSettings(adapter, log) {
             ? adapter.nativeMenuController.saveSettings(patch) : adapter.saveSettings(patch),
           readNativeMenu: adapter.nativeMenuController?.read,
           saveNativeMenu: adapter.nativeMenuController?.save,
+          readDiagnostics: adapter.nativeMenuController?.readDiagnostics,
+          runNativeAction: adapter.nativeMenuController
+            ? action => adapter.nativeMenuController.runAction(action) : undefined,
         });
         adapter.settingsFailure = null;
       } catch (error) {
@@ -57,6 +60,7 @@ export default async function KimiDesktop(input, options = {}) {
       ? createBundledNativeMenuDaemon({ stateDir: adapter.stateDir }) : null;
     adapter.nativeMenuController = await createNativeMenuController({
       stateDir: adapter.stateDir,
+      companionStateDir: bundledDaemon?.stateDir || adapter.stateDir,
       companion: bundledDaemon && createNativeMenuCompanion({ stateDir: bundledDaemon.stateDir }),
       supervisor: bundledDaemon && createNativeMenuSupervisor({ stateDir: adapter.stateDir, bundledDaemon }),
       legacyGuard: bundledDaemon && createNativeMenuLegacyGuard(),

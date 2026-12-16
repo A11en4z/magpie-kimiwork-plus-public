@@ -4,6 +4,7 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { rpc } from './rpc.mjs';
 import { normalizeModels, isMenuAlias, neutralPromptAliases } from './catalog.mjs';
 import { prepareLibrary, applyInstructions } from './library.mjs';
@@ -16,9 +17,13 @@ import { inspectRolePlugins, disableRolePluginsSync } from './role-plugin-state.
 import { validateModelOptions, applyReasoningOptions } from './model-options.mjs';
 import { countContextTokens } from './context-budget.mjs';
 import { processExists } from './proc.mjs';
+import { detectKimiAgentConflicts } from './plugin-conflict.mjs';
+import { detectKimiEnvironment, evaluateKimiCompatibility } from './kimi-compatibility.mjs';
 import {
   BRIDGE_HOST_SERVICE, BRIDGE_VERIFY_PATH, nativeMenuBridgeProof, publishNativeMenuBridgeTarget,
 } from './native-menu-bridge.mjs';
+
+const SELF_PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const PROVIDER = 'daimon-kimi-code';
 const TOOL_ORIGIN = 'https://agent-gw.kimi.com';
@@ -220,9 +225,13 @@ export function defaultKimiDirectory(home = os.homedir(), { platform = process.p
 }
 
 export class KimiAdapter {
-  constructor({ home = os.homedir(), stateDir, kimiDir, intervalMs = 1000, stabilityMs = 2000,
+  constructor({ home = os.homedir(), stateDir, kimiDir, appData, magpieConfigDir,
+    intervalMs = 1000, stabilityMs = 2000,
     rpcCall = rpc, fetchImpl = globalThis.fetch, setPrimaryModel = null, nativeMenuMode = false,
     handoff = false, log = () => {} } = {}) {
+    this.home = home;
+    this.appData = appData || (process.platform === 'win32' ? path.join(home, 'AppData', 'Roaming') : '');
+    this.magpieConfigDir = magpieConfigDir || path.join(home, '.config', 'magpie');
     this.stateDir = stateDir || path.join(home, '.config', 'magpie-kimi');
     this.kimiDir = kimiDir || defaultKimiDirectory(home);
     this.configFile = path.join(this.kimiDir, 'config.json');
@@ -343,6 +352,41 @@ export class KimiAdapter {
   }
 
   saveState() { atomicJSON(this.stateFile, this.state); }
+
+  pluginConflict() {
+    const at = Date.now();
+    if (this.conflictCache && at < this.conflictCache.until) return this.conflictCache.value;
+    const value = detectKimiAgentConflicts({
+      configDir: this.magpieConfigDir,
+      selfDir: SELF_PLUGIN_DIR,
+    });
+    this.conflictCache = { until: at + 10000, value };
+    return value;
+  }
+
+  nativeMenuEnvironment() {
+    const at = Date.now();
+    if (this.environmentCache && at < this.environmentCache.until) return this.environmentCache.value;
+    const detected = detectKimiEnvironment({
+      appData: this.appData || undefined,
+      home: this.home,
+      kimiDir: this.kimiDir,
+    });
+    let running = false;
+    try {
+      const runner = readJSON(this.runnerFile);
+      const pid = runner?.control?.endpoint?.pid ?? runner?.endpoint?.pid ?? runner?.pid;
+      running = runner?.lifecycleStatus === 'running'
+        && (!Number.isSafeInteger(pid) || processExists(pid));
+    } catch { /* Kimi is not running. */ }
+    const value = {
+      desktopRunning: running,
+      desktopVersion: detected.desktopVersion,
+      runtimeVersion: detected.runtimeVersion,
+    };
+    this.environmentCache = { until: at + 30000, value };
+    return value;
+  }
 
   async gatewayCatalogRaw(target, key) {
     // Magpie applies this agent's visibility and model selection. The key
@@ -566,6 +610,37 @@ export class KimiAdapter {
   nativeMenuEndpoint() {
     return this.nativeMenuMode === true && this.nativeMenuConfig.enabled === true
       && this.nativeMenuURL ? this.nativeMenuURL : null;
+  }
+
+  async verifyNativeMenuForwarding() {
+    const endpoint = this.nativeMenuEndpoint();
+    const expected = new Set(Array.isArray(this.nativeMenuConfig.modelIds)
+      ? this.nativeMenuConfig.modelIds : []);
+    if (!endpoint || !this.nativeMenuConfig.apiKey || !expected.size) {
+      return { ready: false, reason: 'native_menu_forward_not_ready' };
+    }
+    try {
+      const response = await this.fetchImpl(endpoint + '/models', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer ' + this.nativeMenuConfig.apiKey,
+        },
+        signal: AbortSignal.timeout(6000),
+        redirect: 'error',
+        proxy: '',
+      });
+      if (!response.ok) return { ready: false, reason: 'native_menu_forward_refused' };
+      const body = await response.json();
+      const ids = Array.isArray(body?.data) ? body.data.map(row => row?.id) : [];
+      if (ids.length !== expected.size || new Set(ids).size !== expected.size
+          || ids.some(id => !expected.has(id))) {
+        return { ready: false, reason: 'native_menu_forward_mismatch' };
+      }
+      return { ready: true, models: ids.length };
+    } catch {
+      return { ready: false, reason: 'native_menu_forward_unavailable' };
+    }
   }
 
   async applyNativeMenu(configuration = {}) {
@@ -1821,8 +1896,11 @@ export class KimiAdapter {
         return;
       }
     }
-    this.report('native_menu_ready', { models: readiness.modelIds.length,
-      signedRoles: readiness.roleBindingsReady === true });
+    const directory = this.nativeMenuController?.read().status;
+    const code = !directory || directory.state === 'ready' ? 'native_menu_ready' : directory.state;
+    this.report(code, { models: readiness.modelIds.length,
+      signedRoles: readiness.roleBindingsReady === true,
+      ...(directory?.reason ? { reason: directory.reason } : {}) });
   }
 
   async tick() {
@@ -1831,6 +1909,22 @@ export class KimiAdapter {
     this.nativeRewriteConflict = false;
     try {
       await this.syncSettings?.();
+      if (this.nativeMenuMode) {
+        if (this.pluginConflict().conflict) {
+          this.setNativeMenuState('native_menu_plugin_conflict');
+          this.report('native_menu_plugin_conflict');
+          return;
+        }
+        const environment = this.nativeMenuEnvironment();
+        const compatibility = evaluateKimiCompatibility({
+          version: environment.desktopVersion, runtimeVersion: environment.runtimeVersion,
+        });
+        if (compatibility.state === 'incompatible') {
+          this.setNativeMenuState('native_menu_kimi_incompatible');
+          this.report('native_menu_kimi_incompatible', { reason: compatibility.reason });
+          return;
+        }
+      }
       if (!this.bootstrap()) return;
       if (!this.ownLock()) return;
       const desired = readJSON(this.connectionFile);

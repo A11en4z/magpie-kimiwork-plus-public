@@ -3,11 +3,11 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.1.17';
-const BUILD_ID = '1.1.17-cfb3c6f';
-const SHA256 = 'cc1c9bf76c00b473044d1b1997d56bcb3e61a65e3b4dc5b41fe34fef0cad42e5';
+const VERSION = '1.1.24';
+const BUILD_ID = '1.1.24-9d83201';
+const SHA256 = '9a09ef452bb61aa2cc2687f23a7f9b69fc9a3e10f6d5a25792400eb67f7ffc05';
 const BINARY_NAME = 'gateway-daemon.exe';
-const SIZE = 22_205_440;
+const SIZE = 24_016_896;
 const PAYLOAD = fileURLToPath(new URL(
   `./vendor/kimiwork-plus/${VERSION}/windows-amd64/${BINARY_NAME}`, import.meta.url,
 ));

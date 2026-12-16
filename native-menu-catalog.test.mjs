@@ -193,3 +193,19 @@ describe('compileNativeMenuModels', () => {
     expect(compileNativeMenuModels(rawCatalog(), [])).toEqual([]);
   });
 });
+
+
+test('same-name models from a route group and a provider stay distinguishable', () => {
+  const catalog = { data: [
+    { id: 'group/deepseek', magpie_label: 'DeepSeek V4.1 Flash', context_window: 200000 },
+    { id: 'opencode-go/deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', context_window: 200000 },
+    { id: 'vendor/unique', display_name: 'Unique Name', context_window: 64000 },
+  ] };
+  const names = compileNativeMenuModels(catalog,
+    ['group/deepseek', 'opencode-go/deepseek-v4.1-flash', 'vendor/unique']).map(row => row.name);
+  expect(names).toEqual([
+    'DeepSeek V4.1 Flash [路由组]',
+    'DeepSeek V4.1 Flash [opencode-go]',
+    'Unique Name',
+  ]);
+});

@@ -52,7 +52,7 @@ async function collectManifestArtifacts() {
 }
 
 test('package entry files and page service match the manifest', async () => {
-  assert.equal(manifest.version, '0.1.8-native-menu.17');
+  assert.equal(manifest.version, '0.1.8-native-menu.18');
 
   const files = {
     main: packageFile(manifest.main),
@@ -89,6 +89,7 @@ test('package artifact inventory contains only the expected files', async () => 
     'catalog.mjs',
     'context-budget.mjs',
     'index.mjs',
+    'kimi-compatibility.mjs',
     'kimi-desktop.agent.js',
     'library.mjs',
     'model-options.mjs',
@@ -104,6 +105,7 @@ test('package artifact inventory contains only the expected files', async () => 
     'package.json',
     'page/boot.js',
     'page/index.html',
+    'plugin-conflict.mjs',
     'primary-model.mjs',
     'proc.mjs',
     'role-plugin-state.mjs',
@@ -112,14 +114,14 @@ test('package artifact inventory contains only the expected files', async () => 
     'secondary-config.mjs',
     'settings.html',
     'settings.mjs',
-    'vendor/kimiwork-plus/1.1.17/windows-amd64/LICENSE',
-    'vendor/kimiwork-plus/1.1.17/windows-amd64/THIRD_PARTY_NOTICES.txt',
-    'vendor/kimiwork-plus/1.1.17/windows-amd64/gateway-daemon.exe',
+    'vendor/kimiwork-plus/1.1.24/windows-amd64/LICENSE',
+    'vendor/kimiwork-plus/1.1.24/windows-amd64/THIRD_PARTY_NOTICES.txt',
+    'vendor/kimiwork-plus/1.1.24/windows-amd64/gateway-daemon.exe',
     'vendor/kimiwork-plus/README.md',
   ].sort();
 
   assert.deepEqual(await collectManifestArtifacts(), expected);
-  assert.equal(expected.filter(file => /\.(?:mjs|js)$/.test(file)).length, 26);
+  assert.equal(expected.filter(file => /\.(?:mjs|js)$/.test(file)).length, 28);
 });
 
 test('every static relative import from the runtime entry is included in the package files', async () => {
@@ -179,14 +181,14 @@ test('plugin name and localized summaries stay within manifest limits', () => {
 });
 
 test('the bundled Windows daemon and its notices are pinned to the reviewed bytes', async () => {
-  const root = packageFile('vendor/kimiwork-plus/1.1.17/windows-amd64');
+  const root = packageFile('vendor/kimiwork-plus/1.1.24/windows-amd64');
   const binary = path.join(root, 'gateway-daemon.exe');
   const bytes = await readFile(binary);
 
-  assert.equal(bytes.length, 22_205_440);
+  assert.equal(bytes.length, 24_016_896);
   assert.equal(
     createHash('sha256').update(bytes).digest('hex'),
-    'cc1c9bf76c00b473044d1b1997d56bcb3e61a65e3b4dc5b41fe34fef0cad42e5',
+    '9a09ef452bb61aa2cc2687f23a7f9b69fc9a3e10f6d5a25792400eb67f7ffc05',
   );
   await Promise.all(['LICENSE', 'THIRD_PARTY_NOTICES.txt'].map(async name => {
     assert.equal((await stat(path.join(root, name))).isFile(), true, `${name} must be a file`);

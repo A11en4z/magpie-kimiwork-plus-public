@@ -51,10 +51,19 @@
   #notice { min-height: 1.6em; margin-top: 12px; }
   .error { color: light-dark(#b42318, #ffb4a9); }
   .guidance { margin-top: 28px; font-size: 13px; color: GrayText; }
+  .native-diagnostics { margin-top: 16px; }
+  .native-diagnostics h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+  .diagnostic-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 18px; margin: 0; }
+  .diagnostic-row { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas); }
+  .diagnostic-row[hidden] { display: none; }
+  .diagnostic-row dt { color: GrayText; }
+  .diagnostic-row dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+  .native-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .native-actions button { padding: 6px 12px; }
   @media (max-width: 560px) {
     .native-menu-heading { display: block; }
     .mode-switch { margin-top: 12px; }
-    .native-status { grid-template-columns: 1fr; }
+    .native-status, .diagnostic-list { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -79,6 +88,26 @@
       <div class="native-status-card"><strong id="native-menu-takeover-label">Automatic takeover</strong><span id="native-menu-takeover">Checking…</span></div>
     </div>
     <p id="native-menu-status" class="native-current muted" aria-live="polite"></p>
+    <section id="native-menu-diagnostics" class="native-diagnostics" hidden aria-labelledby="native-diagnostics-title">
+      <h3 id="native-diagnostics-title">Diagnostics</h3>
+      <dl class="diagnostic-list">
+        <div class="diagnostic-row"><dt id="native-diag-gateway-label">Magpie gateway</dt><dd id="native-diag-gateway"></dd></div>
+        <div class="diagnostic-row"><dt id="native-diag-desktop-label">Kimi Desktop</dt><dd id="native-diag-desktop"></dd></div>
+        <div class="diagnostic-row"><dt id="native-diag-backend-label">KimiWork + background</dt><dd id="native-diag-backend"></dd></div>
+        <div class="diagnostic-row"><dt id="native-diag-visible-label">Magpie visible models</dt><dd id="native-diag-visible"></dd></div>
+        <div class="diagnostic-row"><dt id="native-diag-imported-label">Kimi imported models</dt><dd id="native-diag-imported"></dd></div>
+        <div class="diagnostic-row"><dt id="native-diag-consistency-label">Model consistency</dt><dd id="native-diag-consistency"></dd></div>
+        <div class="diagnostic-row"><dt id="native-diag-sync-label">Last sync</dt><dd id="native-diag-sync"></dd></div>
+        <div class="diagnostic-row" id="native-diag-conflict-row" hidden><dt id="native-diag-conflict-label">Plugin conflict</dt><dd id="native-diag-conflict"></dd></div>
+      </dl>
+    </section>
+    <div class="native-actions">
+      <button type="button" id="native-resync">Resync now</button>
+      <button type="button" id="native-restart-backend">Restart background</button>
+      <button type="button" id="native-restore">Restore connection</button>
+      <button type="button" id="native-export-diagnostics">Export diagnostics</button>
+    </div>
+    <button type="button" id="native-refresh">Refresh status</button>
     <fieldset id="native-menu-models" disabled aria-describedby="native-menu-models-hint">
       <legend id="native-menu-models-label">Models and route groups in the native menu</legend>
       <div id="native-menu-model-list" class="model-list"></div>
@@ -160,6 +189,45 @@
     nativeModelsHint: ['Only checked models are compiled into the native menu. A missing or duplicate selection stops synchronization instead of guessing.', '只有勾选的项目会编译进原生菜单。勾选项缺失或重复时会停止同步，不会猜测或回退。'],
     nativeNoModels: ['No gateway models are available. Refresh the catalog and try again.', '暂无可用网关模型，请刷新目录后重试。'],
     nativeSave: ['Save native-menu choice', '保存原生菜单选择'],
+    nativeDiagnostics: ['Diagnostics', '运行诊断'],
+    diagGateway: ['Magpie gateway', 'Magpie 网关'],
+    diagDesktop: ['Kimi Desktop', 'Kimi Desktop'],
+    diagBackend: ['KimiWork + background', 'KimiWork + 后台'],
+    diagVisible: ['Magpie visible models', 'Magpie 可见模型'],
+    diagImported: ['Kimi imported models', 'Kimi 已同步模型'],
+    diagConsistency: ['Model consistency', '模型一致性'],
+    diagLastSync: ['Last sync', '最近同步'],
+    diagConflict: ['Plugin conflict', '插件冲突'],
+    diagGatewayConnected: ['Connected', '已连接'],
+    diagGatewayCatalogUnavailable: ['Connected; catalog unavailable', '已连接，目录不可用'],
+    diagGatewayDisconnected: ['Not connected', '未连接'],
+    diagDesktopRunning: ['Running', '已运行'],
+    diagDesktopStopped: ['Not running', '未运行'],
+    diagBackendRunning: ['Running', '运行中'],
+    diagBackendStopped: ['Not running', '未运行'],
+    diagConsistent: ['Consistent', '一致'],
+    diagMismatch: ['Mismatch', '不一致'],
+    diagUnknown: ['Not confirmed', '待确认'],
+    diagNever: ['Not recorded', '暂无记录'],
+    diagVersion: ['Version', '版本'],
+    diagRuntime: ['Kernel', '内核'],
+    diagCompatibilitySupported: ['Verified', '已验证'],
+    diagCompatibilityRuntime: ['Runtime check passed', '运行时验证通过'],
+    diagCompatibilityUnverified: ['Pending runtime check', '待运行时验证'],
+    diagCompatibilityIncompatible: ['Incompatible', '不兼容'],
+    diagConflictDetected: ['Another Kimi plugin is active: ', '检测到其他 Kimi 插件：'],
+    nativeResync: ['Resync now', '重新同步'],
+    nativeRestartBackend: ['Restart background', '重启后台'],
+    nativeRestoreConnection: ['Restore connection', '恢复接入'],
+    nativeExportDiagnostics: ['Export diagnostics', '导出诊断信息'],
+    nativeResyncing: ['Requesting a new synchronization…', '正在重新同步…'],
+    nativeResynced: ['Synchronization checked.', '已重新核对同步。'],
+    nativeRestartingBackend: ['Restarting the background service…', '正在重启后台服务…'],
+    nativeRestartedBackend: ['Background restart requested.', '已请求重启后台。'],
+    nativeRestoring: ['Restoring the previous connection…', '正在恢复接入…'],
+    nativeRestoreRequested: ['Connection restore requested.', '已请求恢复接入。'],
+    nativeExporting: ['Preparing diagnostics…', '正在导出诊断信息…'],
+    nativeDiagnosticsExported: ['Diagnostics exported.', '诊断信息已导出。'],
     nativePrepare: ['Set up the Kimi Work model menu', '完成 Kimi Work 模型菜单设置'],
     nativeSaving: ['Saving native-menu choice…', '正在保存原生菜单选择…'],
     nativeSaved: ['Native-menu choice saved.', '原生菜单选择已保存。'],
@@ -226,6 +294,12 @@
   };
   const text = key => localize(copy[key]);
   const statusNames = {
+    native_menu_ready: ['Kimi Work is connected.', 'Kimi Work 已连接。'],
+    native_menu_sync_failed: ['Directory synchronization failed.', '模型目录同步失败。'],
+    native_menu_sync_pending: ['Checking the Kimi Work directory.', '正在核对 Kimi Work 模型目录。'],
+    native_menu_plugin_conflict: ['Another Kimi plugin with the same agent is active. Disable it before syncing.', '检测到使用相同 Agent 的其他 Kimi 插件。请先停用后再同步。'],
+    native_menu_kimi_incompatible: ['This Kimi Desktop or runtime version is not compatible. Writes are paused.', '当前 Kimi Desktop 或内核版本不兼容，已暂停写入。'],
+    native_menu_kimi_runtime_unverified: ['Kimi has not confirmed the compatibility check. Writes are paused until you resync.', 'Kimi 尚未确认兼容性检查。重新同步前将暂停写入。'],
     connected: ['Kimi is connected.', 'Kimi 已连接。'],
     disconnected: ['Kimi is disconnected.', 'Kimi 未连接。'],
     waiting_kimi: ['Waiting for Kimi Work to start.', '等待 Kimi Work 启动。'],
@@ -254,6 +328,19 @@
     adapter_failed: ['The Kimi connection encountered a problem. Refresh to retry.', 'Kimi 连接出现问题，请刷新重试。'],
   };
   const nativeMenuStatusNames = {
+    foreign_model: ['Kimi reported a model conflict. Check the KimiWork + version and model settings.', 'Kimi 报告模型配置冲突。请核对 KimiWork + 版本和模型设置。'],
+    foreign_provider: ['Kimi reported a provider conflict. Check the provider settings.', 'Kimi 报告供应商配置冲突。请检查供应商设置。'],
+    native_readback_unverified: ['Kimi has not confirmed the active account and directory.', 'Kimi 尚未确认当前账号和模型目录。'],
+    native_catalog_stale_models: ['The active menu differs from Magpie. Waiting for synchronization.', 'Kimi 菜单与 Magpie 可见模型不一致，正在等待同步。'],
+    kimi_runtime_unverified: ['Kimi did not confirm the runtime compatibility check. Writes are paused; use Resync to retry.', 'Kimi 未通过运行时兼容检查，已暂停写入；可点击重新同步重试。'],
+    kimi_runtime_version_unsupported: ['This Kimi runtime version is not supported by the native model menu.', '当前 Kimi 内核版本不受原生模型菜单支持。'],
+    kimi_version_unverified: ['This Kimi Desktop version is not verified yet; runtime checks are required.', '当前 Kimi Desktop 版本尚未验证，需要进行运行时检查。'],
+    kimi_version_unavailable: ['The Kimi Desktop version could not be read yet.', '暂时无法读取 Kimi Desktop 版本。'],
+    native_menu_plugin_conflict: ['Another Kimi plugin with the same agent is active. Disable it before syncing.', '检测到使用相同 Agent 的其他 Kimi 插件。请先停用后再同步。'],
+    native_menu_kimi_incompatible: ['This Kimi Desktop or runtime version is not compatible. Writes are paused.', '当前 Kimi Desktop 或内核版本不兼容，已暂停写入。'],
+    native_menu_kimi_runtime_unverified: ['Kimi has not confirmed the compatibility check. Writes are paused until you resync.', 'Kimi 尚未确认兼容性检查。重新同步前将暂停写入。'],
+    native_menu_supervisor_process_mismatch: ['Another background version is active. Quit Magpie fully and reopen it.', '其他版本的后台仍在运行。请完全退出 Magpie 后重新打开。'],
+    native_menu_bundled_stop_pending: ['Waiting for the background service to stop.', '正在等待后台服务退出。'],
     disabled: ['Fixed-model mode is selected.', '当前使用固定模型模式。'],
     native_menu_not_connected: ['Kimi is not connected. Connect Kimi in Magpie Agents → Kimi, then refresh.', 'Kimi 尚未接通。请先在 Magpie Agents → Kimi 接通，然后刷新。'],
     native_menu_secondary_not_supported: ['The saved secondary-role binding conflicts with the current native-menu state. Refresh to retry the signed role setup.', '已保存的辅助模型角色绑定与当前原生菜单状态冲突。请刷新以重试签名角色设置。'],
@@ -274,6 +361,12 @@
     native_menu_auth_failed: ['The bundled companion rejected the integration handshake. Restart Magpie and retry.', '内置后台组件拒绝了集成握手。请重启 Magpie 后重试。'],
     native_menu_ownership_conflict: ['Ownership of the Kimi model directory conflicts with another writer. Release the other writer before retrying.', 'Kimi 模型目录的所有权与其他写入者冲突。请先释放其他写入者后重试。'],
     native_menu_unavailable: ['The bundled background component is unavailable. Restart Magpie and retry.', '内置后台不可用。请重启 Magpie 后重试。'],
+    native_menu_plugin_conflict: ['Another Kimi plugin with the same agent is active. Disable it before retrying.', '检测到使用相同 Agent 的其他 Kimi 插件，请先停用后重试。'],
+    native_menu_kimi_incompatible: ['This Kimi Desktop or runtime version is not compatible. Writes are paused.', '当前 Kimi Desktop 或内核版本不兼容，已暂停写入。'],
+    native_menu_kimi_runtime_unverified: ['Kimi did not confirm the runtime compatibility check. Use Resync to retry.', 'Kimi 未通过运行时兼容检查，请点击重新同步重试。'],
+    native_menu_action_failed: ['The background action failed. Refresh the status before retrying.', '后台操作失败，请刷新状态后重试。'],
+    native_menu_action_invalid: ['The requested action is not available.', '当前操作不可用。'],
+    diagnostics_unavailable: ['Diagnostics are unavailable. Refresh later.', '暂时无法导出诊断信息，请稍后重试。'],
     native_menu_bundled_platform_unsupported: ['The native model menu requires Windows x64.', '原生模型菜单需要 Windows x64。'],
     native_menu_bundled_binary_missing: ['The bundled background component is missing. Reinstall this Magpie plugin.', '插件缺少内置后台，请重新安装此 Magpie 插件。'],
     native_menu_bundled_binary_invalid: ['The bundled component failed its integrity check.', '内置后台未通过完整性校验。'],
@@ -379,6 +472,13 @@
     ['primary-context-label', 'primaryContext'], ['secondary-context-label', 'secondaryContext'],
     ['primary-context-value-label', 'customTokens'], ['secondary-context-value-label', 'customTokens'],
     ['context-guidance', 'contextGuidance'],
+    ['native-diagnostics-title', 'nativeDiagnostics'],
+    ['native-diag-gateway-label', 'diagGateway'], ['native-diag-desktop-label', 'diagDesktop'],
+    ['native-diag-backend-label', 'diagBackend'], ['native-diag-visible-label', 'diagVisible'],
+    ['native-diag-imported-label', 'diagImported'], ['native-diag-consistency-label', 'diagConsistency'],
+    ['native-diag-sync-label', 'diagLastSync'], ['native-diag-conflict-label', 'diagConflict'],
+    ['native-resync', 'nativeResync'], ['native-restart-backend', 'nativeRestartBackend'],
+    ['native-restore', 'nativeRestoreConnection'], ['native-export-diagnostics', 'nativeExportDiagnostics'],
     ['models-hint', 'modelsHint'], ['guidance', 'guidance'], ['path-guidance', 'pathGuidance']]) document.getElementById(id).textContent = text(key);
 
   const token = document.querySelector('meta[name="magpie-kimi-settings-token"]').content;
@@ -395,6 +495,23 @@
   const nativeDescription = document.getElementById('native-menu-description');
   const nativeSave = document.getElementById('native-menu-save');
   const nativeStatus = document.getElementById('native-menu-status');
+  const nativeRefresh = document.getElementById('native-refresh');
+  nativeRefresh.textContent = localize(['Refresh status', '刷新状态']);
+  nativeRefresh.addEventListener('click', () => { void run('GET'); });
+  const nativeDiagnostics = document.getElementById('native-menu-diagnostics');
+  const nativeDiagGateway = document.getElementById('native-diag-gateway');
+  const nativeDiagDesktop = document.getElementById('native-diag-desktop');
+  const nativeDiagBackend = document.getElementById('native-diag-backend');
+  const nativeDiagVisible = document.getElementById('native-diag-visible');
+  const nativeDiagImported = document.getElementById('native-diag-imported');
+  const nativeDiagConsistency = document.getElementById('native-diag-consistency');
+  const nativeDiagLastSync = document.getElementById('native-diag-sync');
+  const nativeConflictRow = document.getElementById('native-diag-conflict-row');
+  const nativeDiagConflict = document.getElementById('native-diag-conflict');
+  const nativeResync = document.getElementById('native-resync');
+  const nativeRestartBackend = document.getElementById('native-restart-backend');
+  const nativeRestore = document.getElementById('native-restore');
+  const nativeExport = document.getElementById('native-export-diagnostics');
   const nativeSecondaryNote = document.getElementById('native-menu-secondary-note');
   const roles = ['primary', 'secondary'];
   const defaults = { primaryModel: '', secondaryModel: '', primaryReasoningEffort: '', secondaryReasoningEffort: '', primaryContextTokens: null, secondaryContextTokens: null };
@@ -417,7 +534,7 @@
   const nativePreparationRequired = () => nativeMode === 'native'
     && ['native_menu_preparation_required', 'native_menu_feature_disabled'].includes(settings?.nativeMenu?.status?.state);
   const nativeStatusText = code => localize(Object.hasOwn(nativeMenuStatusNames, code)
-    ? nativeMenuStatusNames[code] : copy.nativeChecking);
+    ? nativeMenuStatusNames[code] : code ? copy.unknownStatus : copy.nativeChecking);
   const nativeCategory = (explicit, code, category) => {
     if (category === 'takeover') {
       if (explicit === 'automatic') return text('nativeAutoOn');
@@ -433,6 +550,34 @@
     if (category === 'sync' && code === 'ready') return nativeStatusText('ready');
     return nativeStatusText(code);
   };
+  const compatibilityLabel = state => text(state === 'supported' ? 'diagCompatibilitySupported'
+    : state === 'verified_runtime' ? 'diagCompatibilityRuntime'
+      : state === 'incompatible' ? 'diagCompatibilityIncompatible' : 'diagCompatibilityUnverified');
+  function renderDiagnostics(diag) {
+    if (!diag) { nativeDiagnostics.hidden = true; return; }
+    nativeDiagnostics.hidden = false;
+    nativeDiagGateway.textContent = !diag.gateway.connected ? text('diagGatewayDisconnected')
+      : diag.gateway.catalog ? text('diagGatewayConnected') : text('diagGatewayCatalogUnavailable');
+    const desktop = [diag.desktop.running ? text('diagDesktopRunning') : text('diagDesktopStopped')];
+    if (diag.desktop.version) desktop.push(text('diagVersion') + ' ' + diag.desktop.version);
+    if (diag.desktop.runtimeVersion) desktop.push(text('diagRuntime') + ' ' + diag.desktop.runtimeVersion);
+    desktop.push(compatibilityLabel(diag.compatibility.state));
+    nativeDiagDesktop.textContent = desktop.join(' · ');
+    const backend = [diag.backend.running ? text('diagBackendRunning')
+      : diag.backend.state && !['unavailable', 'unverified'].includes(diag.backend.state)
+        ? text('diagBackendStopped') + ' (' + diag.backend.state + ')' : text('diagBackendStopped')];
+    if (diag.backend.version) backend.push(diag.backend.version);
+    nativeDiagBackend.textContent = backend.join(' · ');
+    nativeDiagVisible.textContent = diag.visibleModels === null ? text('diagUnknown') : String(diag.visibleModels);
+    nativeDiagImported.textContent = diag.importedModels === null ? text('diagUnknown') : String(diag.importedModels);
+    nativeDiagConsistency.textContent = text(diag.consistency === 'consistent' ? 'diagConsistent'
+      : diag.consistency === 'mismatch' ? 'diagMismatch' : 'diagUnknown');
+    nativeDiagLastSync.textContent = diag.lastSyncAt ? new Date(diag.lastSyncAt).toLocaleString() : text('diagNever');
+    const conflict = diag.conflict.detected === true;
+    nativeConflictRow.hidden = !conflict;
+    if (conflict) nativeDiagConflict.textContent = text('diagConflictDetected')
+      + (diag.conflict.plugin || text('diagUnknown'));
+  }
   function showNativeStatus() {
     const meta = settings?.nativeMenu;
     if (!meta) return;
@@ -440,10 +585,17 @@
     const displayCode = status.restartRequired === true
       || status.routeRepairState === 'restart_required'
       ? 'native_menu_route_repair_restart_required' : code;
-    nativeStatus.textContent = nativeStatusText(displayCode);
+    const count = followsVisible() && settings.enabled && settings.status !== 'catalog_unavailable'
+      ? localize(['Magpie visible: ', 'Magpie 可见 ']) + settings.models.length
+        + (Number.isSafeInteger(status.importedCount)
+          ? localize([' · Kimi imported: ', ' · Kimi 已导入 ']) + status.importedCount : '') + ' · ' : '';
+    const missing = code === 'native_menu_model_missing' && Array.isArray(status.missingModelIds)
+      && status.missingModelIds.length
+      ? localize([' Missing: ', ' 缺失：']) + status.missingModelIds.join(', ') : '';
+    nativeStatus.textContent = count + nativeStatusText(status.reason || displayCode) + missing;
     document.getElementById('native-menu-readiness').textContent = nativeCategory(status.readiness, code, 'readiness');
-    document.getElementById('native-menu-sync').textContent = nativeCategory(status.sync, code, 'sync');
-    const takeover = status.takeover || (status.automatic === true ? 'automatic' : '');
+    document.getElementById('native-menu-sync').textContent = nativeCategory(status.reason ? status.readiness : status.sync, code, 'sync');
+    const takeover = status.automatic === true ? 'automatic' : status.takeover;
     document.getElementById('native-menu-takeover').textContent = nativeCategory(takeover, code, 'takeover');
     const notes = [text('nativePreviewRequirement')];
     if (meta.requested.mode === 'native') notes.push(text('nativeSecondaryPending'));
@@ -451,6 +603,7 @@
       notes.push(text('nativeReleasePending'));
     }
     nativeSecondaryNote.textContent = notes.join(' ');
+    renderDiagnostics(meta.diagnostics);
   }
   const draftChanges = () => {
     const draft = {};
@@ -495,7 +648,7 @@
     }
     return errors;
   };
-  const dirty = () => Object.keys(changes()).length > 0;
+  const dirty = () => Object.keys(draftChanges()).length > 0;
   const canSave = patch => {
     const fields = Object.keys(patch);
     return settings?.enabled ? fields.length > 0 && !!selection.primaryModel
@@ -522,7 +675,13 @@
         : errors.context || text(cap === null ? 'contextUnavailable' : 'contextAvailable').replace('{limit}', cap);
       document.getElementById(`${role}-options-hint`).textContent = text(inactive ? 'secondaryInactive' : 'optionsHint');
     }
-    refresh.disabled = busy;
+    refresh.disabled = nativeRefresh.disabled = busy;
+    const nativeModeAvailable = !busy && !!settings?.nativeMenu?.requested;
+    const nativeRequestedMode = settings?.nativeMenu?.requested?.mode;
+    nativeResync.disabled = !nativeModeAvailable || nativeRequestedMode !== 'native';
+    nativeRestartBackend.disabled = !nativeModeAvailable || nativeRequestedMode !== 'native';
+    nativeRestore.disabled = !nativeModeAvailable || nativeRequestedMode !== 'native';
+    nativeExport.disabled = !nativeModeAvailable;
     save.disabled = busy || !canSave(changes());
     updateNativeControls();
   };
@@ -707,10 +866,10 @@
     connection.textContent = localize(Object.hasOwn(statusNames, settings.status) ? statusNames[settings.status] : copy.unknownStatus);
     updateControls(); showApplication();
   }
-  async function request(method, body) {
+  async function request(method, body, endpoint = 'api/settings') {
     let response;
     try {
-      response = await fetch(new URL('api/settings', document.baseURI), {
+      response = await fetch(new URL(endpoint, document.baseURI), {
         method, credentials: 'omit', cache: 'no-store',
         headers: { '__KIMI_SETTINGS_HEADER__': token, ...(body ? { 'content-type': 'application/json' } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
@@ -718,12 +877,23 @@
     } catch { throw Object.assign(new Error(), { code: 'unreachable' }); }
     let value;
     try { value = await response.json(); } catch { throw Object.assign(new Error(), { code: 'unreachable' }); }
-    if (!response.ok) throw Object.assign(new Error(), { code: value.error });
+    if (!response.ok) {
+      if (value.error === 'invalid_session' && method === 'GET' && endpoint === 'api/settings' && !dirty() && !nativeDirty()
+          && typeof location !== 'undefined') {
+        const url = new URL(document.baseURI);
+        const last = Number(url.searchParams.get('reconnect')) || 0;
+        if (Date.now() - last > 30000) {
+          url.searchParams.set('reconnect', String(Date.now()));
+          location.replace(url.href);
+        }
+      }
+      throw Object.assign(new Error(), { code: value.error });
+    }
     return value;
   }
   async function run(method) {
     if (busy) return;
-    const patch = changes(), draft = draftChanges(), preserveNative = method === 'GET' || nativeDirty();
+    const patch = changes(), draft = draftChanges(), preserveNative = nativeDirty();
     if (method === 'POST' && !canSave(patch)) return;
     busy = true; updateControls(); tell(text(method === 'POST' ? 'saving' : 'refreshing'));
     try {
@@ -750,23 +920,71 @@
       tell(errorText(error.code) + (nativeDirty() ? text('kept') : ''), true);
     } finally { busy = false; updateControls(); showApplication(); }
   }
+  async function runNativeAction(action, pendingKey, doneKey) {
+    if (busy) return;
+    const draft = draftChanges(), preserveNative = nativeDirty();
+    busy = true; updateControls(); tell(text(pendingKey));
+    try {
+      const value = await request('POST', { action }, 'api/native-menu/action');
+      render(value, draft, preserveNative);
+      tell(text(doneKey));
+    } catch (error) {
+      const code = error.code === 'invalid_request' ? 'native_menu_action_invalid' : error.code;
+      tell(errorText(code), true);
+    } finally {
+      busy = false; updateControls(); showApplication();
+    }
+  }
+  async function exportDiagnostics() {
+    if (busy) return;
+    busy = true; updateControls(); tell(text('nativeExporting'));
+    try {
+      const value = await request('GET', undefined, 'api/diagnostics');
+      const serialized = JSON.stringify(value, null, 2);
+      if (typeof Blob !== 'undefined' && typeof URL !== 'undefined'
+          && typeof URL.createObjectURL === 'function' && typeof document.createElement === 'function') {
+        const url = URL.createObjectURL(new Blob([serialized], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url; link.download = 'magpie-kimi-diagnostics.json';
+        link.click();
+        URL.revokeObjectURL?.(url);
+      }
+      tell(text('nativeDiagnosticsExported'));
+    } catch (error) {
+      tell(errorText(error.code), true);
+    } finally {
+      busy = false; updateControls();
+    }
+  }
   let checkingNativeProgress = false;
   setInterval(async () => {
     const current = settings?.nativeMenu;
-    if (document.hidden || busy || checkingNativeProgress || current?.requested?.mode !== 'native'
-        || current.status.state === 'ready') return;
+    if (document.hidden || busy || checkingNativeProgress || current?.requested?.mode !== 'native') return;
     checkingNativeProgress = true;
     try {
       const view = await request('GET');
       if (!busy && settings?.nativeMenu === current && view.nativeMenu) {
         const keepDraft = nativeDirty();
-        settings.nativeMenu = view.nativeMenu;
-        renderNative(view, keepDraft);
-        updateNativeControls();
+        if (!dirty() && !keepDraft && JSON.stringify(view.models) !== JSON.stringify(settings.models)) {
+          render(view);
+        } else {
+          settings.nativeMenu = view.nativeMenu;
+          settings.status = view.status;
+          renderNative(view, keepDraft);
+          updateNativeControls();
+          connection.textContent = localize(statusNames[view.status] || copy.unknownStatus);
+        }
       }
-    } catch { /* Preserve the last visible state until the next check. */ }
+    } catch (error) {
+      if (!busy && settings?.nativeMenu === current) {
+        nativeStatus.textContent = errorText(error.code);
+        for (const field of ['readiness', 'sync', 'takeover']) {
+          document.getElementById('native-menu-' + field).textContent = nativeStatusText('unavailable');
+        }
+      }
+    }
     finally { checkingNativeProgress = false; }
-  }, 3000);
+  }, 5000);
   function changed() {
     updateControls(); showApplication();
     const error = roles.flatMap(role => Object.values(validation(role))).find(Boolean);
@@ -785,6 +1003,14 @@
     nativeChanged();
   });
   nativeSave.addEventListener('click', () => { void runNative(); });
+  nativeResync.addEventListener('click', () => { void runNativeAction('resync', 'nativeResyncing', 'nativeResynced'); });
+  nativeRestartBackend.addEventListener('click', () => {
+    void runNativeAction('restart-backend', 'nativeRestartingBackend', 'nativeRestartedBackend');
+  });
+  nativeRestore.addEventListener('click', () => {
+    void runNativeAction('restore-connection', 'nativeRestoring', 'nativeRestoreRequested');
+  });
+  nativeExport.addEventListener('click', () => { void exportDiagnostics(); });
   document.getElementById('settings-form').addEventListener('submit', event => {
     event.preventDefault(); if (!save.disabled) void run('POST');
   });
